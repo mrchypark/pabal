@@ -1,0 +1,17 @@
+# Binaries
+/pabal
+*.exe
+*.out
+*.test
+
+# Local data
+.pabal/
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
