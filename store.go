@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mrchypark/rhiza"
@@ -15,6 +18,9 @@ import (
 type Store struct {
 	rhiza *RhizaStore
 	sink  EventSink
+
+	verMu   sync.RWMutex
+	roomVer map[string]uint64
 }
 
 // NewStore creates a chat Store backed by RhizaStore.
@@ -22,7 +28,31 @@ func NewStore(rhizaStore *RhizaStore, sink EventSink) (*Store, error) {
 	if rhizaStore == nil || rhizaStore.db == nil {
 		return nil, errors.New("rhiza store is required")
 	}
-	return &Store{rhiza: rhizaStore, sink: sink}, nil
+	return &Store{
+		rhiza:   rhizaStore,
+		sink:    sink,
+		roomVer: make(map[string]uint64),
+	}, nil
+}
+
+// RoomVersion returns a local monotonic counter incremented on mutations to roomID.
+func (s *Store) RoomVersion(roomID string) uint64 {
+	if s == nil {
+		return 0
+	}
+	s.verMu.RLock()
+	v := s.roomVer[roomID]
+	s.verMu.RUnlock()
+	return v
+}
+
+func (s *Store) bumpRoomVersion(roomID string) {
+	if s == nil || roomID == "" {
+		return
+	}
+	s.verMu.Lock()
+	s.roomVer[roomID]++
+	s.verMu.Unlock()
 }
 
 func (s *Store) nowRFC3339() string {
@@ -442,12 +472,17 @@ func scanParticipantRow(row []any) (Participant, error) {
 }
 
 func (s *Store) EnsureMemberParticipant(ctx context.Context, workspaceID, roomID, principalRef, displayName string) (Participant, error) {
+	_, part, err := s.EnsureMemberParticipantWithRoom(ctx, workspaceID, roomID, principalRef, displayName)
+	return part, err
+}
+
+func (s *Store) EnsureMemberParticipantWithRoom(ctx context.Context, workspaceID, roomID, principalRef, displayName string) (Room, Participant, error) {
 	room, err := s.GetRoom(ctx, workspaceID, roomID)
 	if err != nil {
-		return Participant{}, err
+		return Room{}, Participant{}, err
 	}
 	if strings.TrimSpace(principalRef) == "" {
-		return Participant{}, ErrForbidden
+		return Room{}, Participant{}, ErrForbidden
 	}
 	res, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
 		SQL:         `SELECT room_id, participant_id, party_id, kind, principal_ref, display_name, role, notification_policy, last_read_seq, revoked_at, claimed_at, created_at FROM pabal_chat_participants WHERE room_id = ? AND principal_ref = ? AND kind = 'member' AND revoked_at = ''`,
@@ -455,17 +490,18 @@ func (s *Store) EnsureMemberParticipant(ctx context.Context, workspaceID, roomID
 		Consistency: s.rhiza.readConsistency(),
 	})
 	if err != nil {
-		return Participant{}, fmt.Errorf("query member participant: %w", err)
+		return Room{}, Participant{}, fmt.Errorf("query member participant: %w", err)
 	}
 	if len(res.Rows) > 0 {
-		return scanParticipantRow(res.Rows[0])
+		p, sErr := scanParticipantRow(res.Rows[0])
+		return room, p, sErr
 	}
 	if room.Scope == RoomScopeInternalPrivate {
-		return Participant{}, ErrForbidden
+		return Room{}, Participant{}, ErrForbidden
 	}
 	partID, err := newRandomID("part")
 	if err != nil {
-		return Participant{}, err
+		return Room{}, Participant{}, err
 	}
 	if strings.TrimSpace(displayName) == "" {
 		displayName = principalRef
@@ -483,7 +519,7 @@ func (s *Store) EnsureMemberParticipant(ctx context.Context, workspaceID, roomID
 		}},
 	})
 	if err != nil {
-		return Participant{}, fmt.Errorf("register member participant: %w", err)
+		return Room{}, Participant{}, fmt.Errorf("register member participant: %w", err)
 	}
 	if execRes.Status != rhiza.MutationCommitted {
 		existingRes, qErr := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
@@ -492,11 +528,13 @@ func (s *Store) EnsureMemberParticipant(ctx context.Context, workspaceID, roomID
 			Consistency: s.rhiza.readConsistency(),
 		})
 		if qErr == nil && len(existingRes.Rows) > 0 {
-			return scanParticipantRow(existingRes.Rows[0])
+			p, sErr := scanParticipantRow(existingRes.Rows[0])
+			return room, p, sErr
 		}
-		return Participant{}, fmt.Errorf("register member participant: status %q", execRes.Status)
+		return Room{}, Participant{}, fmt.Errorf("register member participant: status %q", execRes.Status)
 	}
-	return Participant{
+	s.bumpRoomVersion(room.ID)
+	return room, Participant{
 		RoomID:             room.ID,
 		ParticipantID:      partID,
 		PartyID:            HostPartyID(workspaceID),
@@ -561,6 +599,7 @@ func (s *Store) AddInternalMember(ctx context.Context, workspaceID, roomID, acto
 		}
 		return Participant{}, fmt.Errorf("add internal member: status %q", execRes.Status)
 	}
+	s.bumpRoomVersion(room.ID)
 	return Participant{
 		RoomID:             room.ID,
 		ParticipantID:      partID,
@@ -646,6 +685,7 @@ func (s *Store) UpdateNotificationPolicy(ctx context.Context, roomID, participan
 	if err != nil || res.Status != rhiza.MutationCommitted {
 		return fmt.Errorf("update notification policy: %w", err)
 	}
+	s.bumpRoomVersion(roomID)
 	return nil
 }
 
@@ -663,6 +703,7 @@ func (s *Store) MarkRoomRead(ctx context.Context, roomID, participantID string, 
 	if err != nil || res.Status != rhiza.MutationCommitted {
 		return fmt.Errorf("mark room read: %w", err)
 	}
+	s.bumpRoomVersion(roomID)
 	return nil
 }
 
@@ -747,6 +788,7 @@ func (s *Store) execWithSeqStatement(
 	if len(execRes.Statements) == 0 || len(execRes.Statements[0].Rows) == 0 || len(execRes.Statements[0].Rows[0]) == 0 {
 		return 0, errors.New("commit chat event: missing returned last_seq")
 	}
+	s.bumpRoomVersion(roomID)
 	return asInt64(execRes.Statements[0].Rows[0][0]), nil
 }
 
@@ -873,6 +915,7 @@ func (s *Store) HideMessageForParticipant(ctx context.Context, roomID, participa
 	if err != nil || res.Status != rhiza.MutationCommitted {
 		return fmt.Errorf("hide message: %w", err)
 	}
+	s.bumpRoomVersion(roomID)
 	return nil
 }
 
@@ -1202,54 +1245,104 @@ func (s *Store) ListEventsOnlyAfter(ctx context.Context, roomID string, afterSeq
 }
 
 func (s *Store) ListEventsAfterWithViewer(ctx context.Context, roomID, viewerParticipantID string, afterSeq int64, sharedOnly bool, limit int) ([]ChatEvent, []MessageView, int64, error) {
-	evts, maxSeq, err := s.ListEventsOnlyAfter(ctx, roomID, afterSeq, sharedOnly, limit)
-	if err != nil {
-		return nil, nil, 0, err
+	return s.ListEventsAfterWithOptions(ctx, roomID, viewerParticipantID, afterSeq, sharedOnly, limit, true, true)
+}
+
+func (s *Store) ListEventsAfterWithOptions(ctx context.Context, roomID, viewerParticipantID string, afterSeq int64, sharedOnly bool, limit int, includeEvents, includeMessages bool) ([]ChatEvent, []MessageView, int64, error) {
+	if !ValidID(roomID) {
+		return nil, nil, 0, ErrInvalidInput
 	}
 	if limit <= 0 || limit > DefaultEventPageLimit {
 		limit = DefaultEventPageLimit
 	}
-	visFilter := ""
-	if sharedOnly {
-		visFilter = " AND visibility = 'shared'"
+	if !includeEvents && !includeMessages {
+		includeEvents = true
+		includeMessages = true
 	}
-	hideFilter := ""
-	args := []any{roomID, afterSeq}
-	if viewerParticipantID != "" {
-		hideFilter = " AND NOT EXISTS (SELECT 1 FROM pabal_chat_hidden_messages h WHERE h.room_id = pabal_chat_messages_view.room_id AND h.message_id = pabal_chat_messages_view.message_id AND h.participant_id = ?)"
-		args = append(args, viewerParticipantID)
-	}
-	args = append(args, limit)
-	msgRes, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
-		SQL:         `SELECT room_id, message_id, parent_message_id, participant_id, visibility, body, attachment_asset_id, attachment_sha256, attachment_name, attachment_mime, attachment_size, edited_at, deleted_at, created_seq, last_seq, created_at FROM pabal_chat_messages_view WHERE room_id = ? AND last_seq > ?` + visFilter + hideFilter + ` ORDER BY last_seq ASC LIMIT ?`,
-		Args:        args,
-		Consistency: s.rhiza.readConsistency(),
-	})
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	msgs := make([]MessageView, 0, len(msgRes.Rows))
-	for _, row := range msgRes.Rows {
-		msgs = append(msgs, MessageView{
-			RoomID:            asString(row[0]),
-			MessageID:         asString(row[1]),
-			ParentMessageID:   asString(row[2]),
-			ParticipantID:     asString(row[3]),
-			Visibility:        Visibility(asString(row[4])),
-			Body:              asString(row[5]),
-			AttachmentAssetID: asString(row[6]),
-			AttachmentSHA256:  asString(row[7]),
-			AttachmentName:    asString(row[8]),
-			AttachmentMIME:    asString(row[9]),
-			AttachmentSize:    asInt64(row[10]),
-			EditedAt:          asString(row[11]),
-			DeletedAt:         asString(row[12]),
-			CreatedSeq:        asInt64(row[13]),
-			LastSeq:           asInt64(row[14]),
-			CreatedAt:         asString(row[15]),
+
+	queryMessages := func() ([]MessageView, error) {
+		visFilter := ""
+		if sharedOnly {
+			visFilter = " AND visibility = 'shared'"
+		}
+		hideFilter := ""
+		args := []any{roomID, afterSeq}
+		if viewerParticipantID != "" {
+			hideFilter = " AND NOT EXISTS (SELECT 1 FROM pabal_chat_hidden_messages h WHERE h.room_id = pabal_chat_messages_view.room_id AND h.message_id = pabal_chat_messages_view.message_id AND h.participant_id = ?)"
+			args = append(args, viewerParticipantID)
+		}
+		args = append(args, limit)
+		msgRes, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
+			SQL:         `SELECT room_id, message_id, parent_message_id, participant_id, visibility, body, attachment_asset_id, attachment_sha256, attachment_name, attachment_mime, attachment_size, edited_at, deleted_at, created_seq, last_seq, created_at FROM pabal_chat_messages_view WHERE room_id = ? AND last_seq > ?` + visFilter + hideFilter + ` ORDER BY last_seq ASC LIMIT ?`,
+			Args:        args,
+			Consistency: s.rhiza.readConsistency(),
 		})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]MessageView, 0, len(msgRes.Rows))
+		for _, row := range msgRes.Rows {
+			out = append(out, MessageView{
+				RoomID:            asString(row[0]),
+				MessageID:         asString(row[1]),
+				ParentMessageID:   asString(row[2]),
+				ParticipantID:     asString(row[3]),
+				Visibility:        Visibility(asString(row[4])),
+				Body:              asString(row[5]),
+				AttachmentAssetID: asString(row[6]),
+				AttachmentSHA256:  asString(row[7]),
+				AttachmentName:    asString(row[8]),
+				AttachmentMIME:    asString(row[9]),
+				AttachmentSize:    asInt64(row[10]),
+				EditedAt:          asString(row[11]),
+				DeletedAt:         asString(row[12]),
+				CreatedSeq:        asInt64(row[13]),
+				LastSeq:           asInt64(row[14]),
+				CreatedAt:         asString(row[15]),
+			})
+		}
+		s.enrichMessages(ctx, roomID, viewerParticipantID, out)
+		return out, nil
 	}
-	s.enrichMessages(ctx, roomID, viewerParticipantID, msgs)
+
+	var (
+		evts   []ChatEvent
+		msgs   []MessageView
+		maxSeq = afterSeq
+		evErr  error
+		msgErr error
+	)
+
+	if includeEvents && includeMessages {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			evts, maxSeq, evErr = s.ListEventsOnlyAfter(ctx, roomID, afterSeq, sharedOnly, limit)
+		}()
+		go func() {
+			defer wg.Done()
+			msgs, msgErr = queryMessages()
+		}()
+		wg.Wait()
+	} else if includeEvents {
+		evts, maxSeq, evErr = s.ListEventsOnlyAfter(ctx, roomID, afterSeq, sharedOnly, limit)
+	} else {
+		msgs, msgErr = queryMessages()
+	}
+	if evErr != nil {
+		return nil, nil, 0, evErr
+	}
+	if msgErr != nil {
+		return nil, nil, 0, msgErr
+	}
+	if !includeEvents {
+		for i := range msgs {
+			if msgs[i].LastSeq > maxSeq {
+				maxSeq = msgs[i].LastSeq
+			}
+		}
+	}
 	return evts, msgs, maxSeq, nil
 }
 
@@ -1257,53 +1350,111 @@ func (s *Store) enrichMessages(ctx context.Context, roomID, viewerParticipantID 
 	if len(msgs) == 0 {
 		return
 	}
-	names := map[string]string{}
-	kinds := map[string]ParticipantKind{}
-	readSeqs := []int64{}
-	if pRes, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
-		SQL:         `SELECT participant_id, display_name, kind, last_read_seq FROM pabal_chat_participants WHERE room_id = ? AND revoked_at = ''`,
-		Args:        []any{roomID},
-		Consistency: s.rhiza.readConsistency(),
-	}); err == nil {
-		for _, r := range pRes.Rows {
-			if len(r) == 4 {
-				pid := asString(r[0])
-				names[pid] = asString(r[1])
-				kinds[pid] = ParticipantKind(asString(r[2]))
-				readSeqs = append(readSeqs, asInt64(r[3]))
-			}
-		}
+
+	// Build IN-clause for page-scoped pin and reaction queries so we never scan the entire room.
+	placeholders := strings.Repeat("?,", len(msgs))
+	placeholders = placeholders[:len(placeholders)-1]
+	inArgs := make([]any, 0, len(msgs)+1)
+	inArgs = append(inArgs, roomID)
+	for i := range msgs {
+		inArgs = append(inArgs, msgs[i].MessageID)
 	}
-	pinned := map[string]bool{}
-	if pinRes, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
-		SQL:         `SELECT message_id FROM pabal_chat_pins WHERE room_id = ?`,
-		Args:        []any{roomID},
-		Consistency: s.rhiza.readConsistency(),
-	}); err == nil {
-		for _, r := range pinRes.Rows {
-			if len(r) == 1 {
-				pinned[asString(r[0])] = true
+
+	var (
+		names        map[string]string
+		kinds        map[string]ParticipantKind
+		readSeqs     []int64
+		pinned       map[string]bool
+		reactsByMsg  map[string][]ReactionCount
+		wg           sync.WaitGroup
+	)
+
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		if pRes, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
+			SQL:         `SELECT participant_id, display_name, kind, last_read_seq, revoked_at FROM pabal_chat_participants WHERE room_id = ?`,
+			Args:        []any{roomID},
+			Consistency: s.rhiza.readConsistency(),
+		}); err == nil {
+			names = make(map[string]string, len(pRes.Rows))
+			kinds = make(map[string]ParticipantKind, len(pRes.Rows))
+			readSeqs = make([]int64, 0, len(pRes.Rows))
+			for _, r := range pRes.Rows {
+				if len(r) == 5 {
+					pid := asString(r[0])
+					names[pid] = asString(r[1])
+					kinds[pid] = ParticipantKind(asString(r[2]))
+					if asString(r[4]) == "" {
+						readSeqs = append(readSeqs, asInt64(r[3]))
+					}
+				}
 			}
+			slices.Sort(readSeqs)
 		}
-	}
-	type reactKey struct{ msgID, emoji string }
-	reactCounts := map[reactKey]int{}
-	reactSelected := map[reactKey]bool{}
-	if rRes, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
-		SQL:         `SELECT message_id, participant_id, emoji FROM pabal_chat_reactions WHERE room_id = ?`,
-		Args:        []any{roomID},
-		Consistency: s.rhiza.readConsistency(),
-	}); err == nil {
-		for _, r := range rRes.Rows {
-			if len(r) == 3 {
-				k := reactKey{msgID: asString(r[0]), emoji: asString(r[2])}
-				reactCounts[k]++
-				if viewerParticipantID != "" && asString(r[1]) == viewerParticipantID {
-					reactSelected[k] = true
+	}()
+
+	go func() {
+		defer wg.Done()
+		if pinRes, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
+			SQL:         `SELECT message_id FROM pabal_chat_pins WHERE room_id = ? AND message_id IN (` + placeholders + `)`,
+			Args:        inArgs,
+			Consistency: s.rhiza.readConsistency(),
+		}); err == nil && len(pinRes.Rows) > 0 {
+			pinned = make(map[string]bool, len(pinRes.Rows))
+			for _, r := range pinRes.Rows {
+				if len(r) == 1 {
+					pinned[asString(r[0])] = true
 				}
 			}
 		}
-	}
+	}()
+
+	go func() {
+		defer wg.Done()
+		if rRes, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
+			SQL:         `SELECT message_id, participant_id, emoji FROM pabal_chat_reactions WHERE room_id = ? AND message_id IN (` + placeholders + `)`,
+			Args:        inArgs,
+			Consistency: s.rhiza.readConsistency(),
+		}); err == nil && len(rRes.Rows) > 0 {
+			type emojiAgg struct {
+				idx map[string]int
+				out []ReactionCount
+			}
+			agg := make(map[string]*emojiAgg, len(rRes.Rows))
+			for _, r := range rRes.Rows {
+				if len(r) != 3 {
+					continue
+				}
+				mid := asString(r[0])
+				pid := asString(r[1])
+				emoji := asString(r[2])
+				a := agg[mid]
+				if a == nil {
+					a = &emojiAgg{idx: make(map[string]int, 4)}
+					agg[mid] = a
+				}
+				pos, ok := a.idx[emoji]
+				if !ok {
+					pos = len(a.out)
+					a.idx[emoji] = pos
+					a.out = append(a.out, ReactionCount{Emoji: emoji})
+				}
+				a.out[pos].Count++
+				if viewerParticipantID != "" && pid == viewerParticipantID {
+					a.out[pos].Selected = true
+				}
+			}
+			reactsByMsg = make(map[string][]ReactionCount, len(agg))
+			for mid, a := range agg {
+				reactsByMsg[mid] = a.out
+			}
+		}
+	}()
+
+	wg.Wait()
+
+	nReaders := len(readSeqs)
 	for i := range msgs {
 		m := &msgs[i]
 		if n := names[m.ParticipantID]; n != "" {
@@ -1312,15 +1463,19 @@ func (s *Store) enrichMessages(ctx context.Context, roomID, viewerParticipantID 
 			m.ParticipantName = m.ParticipantID
 		}
 		m.ParticipantKind = kinds[m.ParticipantID]
-		m.Pinned = pinned[m.MessageID]
-		for _, rs := range readSeqs {
-			if rs >= m.LastSeq {
-				m.ReadByCount++
-			}
+		if pinned != nil {
+			m.Pinned = pinned[m.MessageID]
 		}
-		for k, cnt := range reactCounts {
-			if k.msgID == m.MessageID {
-				m.Reactions = append(m.Reactions, ReactionCount{Emoji: k.emoji, Count: cnt, Selected: reactSelected[k]})
+		if nReaders > 0 {
+			// Count participants whose last_read_seq >= m.LastSeq via binary search.
+			firstGE := sort.Search(nReaders, func(j int) bool {
+				return readSeqs[j] >= m.LastSeq
+			})
+			m.ReadByCount = nReaders - firstGE
+		}
+		if reactsByMsg != nil {
+			if rc := reactsByMsg[m.MessageID]; len(rc) > 0 {
+				m.Reactions = rc
 			}
 		}
 	}
@@ -1496,6 +1651,58 @@ func (s *Store) SearchMessages(ctx context.Context, roomID, viewerParticipantID,
 	}
 	s.enrichMessages(ctx, roomID, viewerParticipantID, msgs)
 	return msgs, nil
+}
+
+// GetMessage returns a single message view by message_id (used for on-demand
+// full-body fetches when timelines are loaded with max_body_bytes previews).
+func (s *Store) GetMessage(ctx context.Context, roomID, messageID, viewerParticipantID string, sharedOnly bool) (MessageView, error) {
+	if !ValidID(roomID) || !ValidID(messageID) {
+		return MessageView{}, ErrInvalidInput
+	}
+	visFilter := ""
+	if sharedOnly {
+		visFilter = " AND visibility = 'shared'"
+	}
+	hideFilter := ""
+	args := []any{roomID, messageID}
+	if viewerParticipantID != "" {
+		hideFilter = " AND NOT EXISTS (SELECT 1 FROM pabal_chat_hidden_messages h WHERE h.room_id = pabal_chat_messages_view.room_id AND h.message_id = pabal_chat_messages_view.message_id AND h.participant_id = ?)"
+		args = append(args, viewerParticipantID)
+	}
+	res, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
+		SQL: `SELECT room_id, message_id, parent_message_id, participant_id, visibility, body, attachment_asset_id, attachment_sha256, attachment_name, attachment_mime, attachment_size, edited_at, deleted_at, created_seq, last_seq, created_at
+		      FROM pabal_chat_messages_view
+		      WHERE room_id = ? AND message_id = ?` + visFilter + hideFilter + ` LIMIT 1`,
+		Args:        args,
+		Consistency: s.rhiza.readConsistency(),
+	})
+	if err != nil {
+		return MessageView{}, err
+	}
+	if len(res.Rows) == 0 {
+		return MessageView{}, ErrNotFound
+	}
+	row := res.Rows[0]
+	msgs := []MessageView{{
+		RoomID:            asString(row[0]),
+		MessageID:         asString(row[1]),
+		ParentMessageID:   asString(row[2]),
+		ParticipantID:     asString(row[3]),
+		Visibility:        Visibility(asString(row[4])),
+		Body:              asString(row[5]),
+		AttachmentAssetID: asString(row[6]),
+		AttachmentSHA256:  asString(row[7]),
+		AttachmentName:    asString(row[8]),
+		AttachmentMIME:    asString(row[9]),
+		AttachmentSize:    asInt64(row[10]),
+		EditedAt:          asString(row[11]),
+		DeletedAt:         asString(row[12]),
+		CreatedSeq:        asInt64(row[13]),
+		LastSeq:           asInt64(row[14]),
+		CreatedAt:         asString(row[15]),
+	}}
+	s.enrichMessages(ctx, roomID, viewerParticipantID, msgs)
+	return msgs[0], nil
 }
 
 func (s *Store) RevokeInviteOrParticipant(ctx context.Context, workspaceID, roomID, revokeID, inviteID, participantID string, revokeAll bool, actor string) ([]string, error) {

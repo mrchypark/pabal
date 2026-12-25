@@ -158,7 +158,8 @@ func (s *Store) SealRoomSegmentUpTo(ctx context.Context, workspaceID, roomID str
 		return SealedSegment{}, fmt.Errorf("%w: no unsealed events", ErrNotFound)
 	}
 
-	var buf bytes.Buffer
+	buf := getBuf()
+	defer putBuf(buf)
 	var seqStart, seqEnd int64
 	count := 0
 	for _, row := range evResp.Rows {
@@ -177,7 +178,7 @@ func (s *Store) SealRoomSegmentUpTo(ctx context.Context, workspaceID, roomID str
 			PayloadJSON:     asString(row[8]),
 			CreatedAt:       asString(row[9]),
 		}
-		line, err := json.Marshal(ev)
+		line, err := marshalJSONFast(ev)
 		if err != nil {
 			return SealedSegment{}, err
 		}
@@ -193,11 +194,13 @@ func (s *Store) SealRoomSegmentUpTo(ctx context.Context, workspaceID, roomID str
 		return SealedSegment{}, fmt.Errorf("%w: no unsealed events", ErrNotFound)
 	}
 
-	filename := fmt.Sprintf("%s-%d-%d.ndjson", roomID, seqStart, seqEnd)
-	asset, _, err := blobs.Create(ctx, workspaceID, filename, "application/x-ndjson", actor, buf.Bytes(), map[string]string{
+	compressed := compressZstdArchive(buf.Bytes())
+	filename := fmt.Sprintf("%s-%d-%d.ndjson.zst", roomID, seqStart, seqEnd)
+	asset, _, err := blobs.Create(ctx, workspaceID, filename, "application/x-ndjson+zstd", actor, compressed, map[string]string{
 		"chat_room_id": roomID,
 		"seq_start":    strconv.FormatInt(seqStart, 10),
 		"seq_end":      strconv.FormatInt(seqEnd, 10),
+		"encoding":     "zstd",
 	})
 	if err != nil {
 		return SealedSegment{}, fmt.Errorf("create cold ndjson asset: %w", err)
@@ -232,6 +235,7 @@ func (s *Store) SealRoomSegmentUpTo(ctx context.Context, workspaceID, roomID str
 	if execResp.Status != rhiza.MutationCommitted {
 		return SealedSegment{}, fmt.Errorf("%w: segment seal conflict (%s)", ErrConflict, execResp.Status)
 	}
+	s.bumpRoomVersion(roomID)
 	s.emit(ctx, "chat.segment.sealed", workspaceID, roomID, actor, fmt.Sprintf("chat:seal:%s:%d:%d", roomID, seqStart, seqEnd))
 
 	var transcript bytes.Buffer
@@ -321,6 +325,7 @@ func (s *Store) ArchiveRoom(ctx context.Context, workspaceID, roomID string, blo
 	if execResp.Status != rhiza.MutationCommitted {
 		return Room{}, nil, fmt.Errorf("%w: archive room rejected (%s)", ErrConflict, execResp.ErrorCode)
 	}
+	s.bumpRoomVersion(roomID)
 	s.emit(ctx, "chat.room.archived", workspaceID, roomID, actor, "chat:room:archive:"+roomID)
 	updated, err := s.GetRoom(ctx, workspaceID, roomID)
 	return updated, sealed, err
@@ -354,6 +359,7 @@ func (s *Store) UnarchiveRoom(ctx context.Context, workspaceID, roomID, actor st
 	if execResp.Status != rhiza.MutationCommitted {
 		return Room{}, fmt.Errorf("%w: unarchive room rejected (%s)", ErrConflict, execResp.ErrorCode)
 	}
+	s.bumpRoomVersion(roomID)
 	s.emit(ctx, "chat.room.unarchived", workspaceID, roomID, actor, "chat:room:unarchive:"+roomID)
 	return s.GetRoom(ctx, workspaceID, roomID)
 }
@@ -393,6 +399,7 @@ func (s *Store) SoftDeleteRoom(ctx context.Context, workspaceID, roomID, actor s
 	if execResp.Status != rhiza.MutationCommitted {
 		return nil, fmt.Errorf("%w: delete room rejected (%s)", ErrConflict, execResp.ErrorCode)
 	}
+	s.bumpRoomVersion(roomID)
 	s.emit(ctx, "chat.room.deleted", workspaceID, roomID, actor, "chat:room:delete:"+roomID)
 	return revokedParts, nil
 }
@@ -506,15 +513,25 @@ func (s *Store) DeleteMessageWithArchive(ctx context.Context, roomID, participan
 // ListEventsAfterWithArchive transparently merges archived cold segments (via
 // daramjwee + Rhiza peer cache + BlobStore passthrough) with hot Rhiza rows.
 func (s *Store) ListEventsAfterWithArchive(ctx context.Context, room Room, viewerParticipantID string, afterSeq int64, sharedOnly bool, limit int, blobs BlobStore, segCache *SegmentCache) ([]ChatEvent, []MessageView, int64, error) {
+	return s.ListEventsAfterWithArchiveOptions(ctx, room, viewerParticipantID, afterSeq, sharedOnly, limit, blobs, segCache, true, true)
+}
+
+// ListEventsAfterWithArchiveOptions merges archived cold segments with hot rows,
+// skipping unneeded event or message queries when includeEvents or includeMessages is false.
+func (s *Store) ListEventsAfterWithArchiveOptions(ctx context.Context, room Room, viewerParticipantID string, afterSeq int64, sharedOnly bool, limit int, blobs BlobStore, segCache *SegmentCache, includeEvents, includeMessages bool) ([]ChatEvent, []MessageView, int64, error) {
 	if limit <= 0 || limit > DefaultEventPageLimit {
 		limit = DefaultEventPageLimit
 	}
+	if !includeEvents && !includeMessages {
+		includeEvents = true
+		includeMessages = true
+	}
 	if room.EvictedThroughSeq <= 0 || afterSeq >= room.EvictedThroughSeq {
-		return s.ListEventsAfterWithViewer(ctx, room.ID, viewerParticipantID, afterSeq, sharedOnly, limit)
+		return s.ListEventsAfterWithOptions(ctx, room.ID, viewerParticipantID, afterSeq, sharedOnly, limit, includeEvents, includeMessages)
 	}
 	segs, err := s.ListSealedSegments(ctx, room.ID)
 	if err != nil {
-		return s.ListEventsAfterWithViewer(ctx, room.ID, viewerParticipantID, afterSeq, sharedOnly, limit)
+		return s.ListEventsAfterWithOptions(ctx, room.ID, viewerParticipantID, afterSeq, sharedOnly, limit, includeEvents, includeMessages)
 	}
 	var coldEvents []ChatEvent
 	for i := len(segs) - 1; i >= 0; i-- {
@@ -531,53 +548,135 @@ func (s *Store) ListEventsAfterWithArchive(ctx context.Context, room Room, viewe
 				continue
 			}
 			coldEvents = append(coldEvents, ev)
+			if len(coldEvents) >= limit {
+				break
+			}
+		}
+		if len(coldEvents) >= limit {
+			break
 		}
 	}
-	softDeletes, _ := s.ListSoftDeletedMessages(ctx, room.ID)
-	hidden, _ := s.ListHiddenMessageIDs(ctx, room.ID, viewerParticipantID)
-	coldMsgs := projectSegmentEventsToMessages(coldEvents, softDeletes, hidden, sharedOnly)
 
-	hotEvts, hotMsgs, hotMaxSeq, err := s.ListEventsAfterWithViewer(ctx, room.ID, viewerParticipantID, afterSeq, sharedOnly, limit)
+	var coldMsgs []MessageView
+	if includeMessages && len(coldEvents) > 0 {
+		softDeletes, sdErr := s.ListSoftDeletedMessages(ctx, room.ID)
+		if sdErr != nil {
+			return nil, nil, 0, sdErr
+		}
+		hidden, hErr := s.ListHiddenMessageIDs(ctx, room.ID, viewerParticipantID)
+		if hErr != nil {
+			return nil, nil, 0, hErr
+		}
+		coldMsgs = projectSegmentEventsToMessages(coldEvents, softDeletes, hidden, sharedOnly)
+	}
+
+	hotEvts, hotMsgs, hotMaxSeq, err := s.ListEventsAfterWithOptions(ctx, room.ID, viewerParticipantID, afterSeq, sharedOnly, limit, includeEvents, includeMessages)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	seenSeq := make(map[int64]struct{}, len(coldEvents)+len(hotEvts))
-	mergedEvts := make([]ChatEvent, 0, len(coldEvents)+len(hotEvts))
+
 	maxSeq := afterSeq
-	for _, ev := range append(coldEvents, hotEvts...) {
-		if _, dup := seenSeq[ev.Seq]; dup {
-			continue
-		}
-		seenSeq[ev.Seq] = struct{}{}
-		mergedEvts = append(mergedEvts, ev)
+	if hotMaxSeq > maxSeq {
+		maxSeq = hotMaxSeq
+	}
+	for _, ev := range coldEvents {
 		if ev.Seq > maxSeq {
 			maxSeq = ev.Seq
 		}
 	}
-	if hotMaxSeq > maxSeq {
-		maxSeq = hotMaxSeq
-	}
-	if len(mergedEvts) > limit {
-		mergedEvts = mergedEvts[:limit]
+
+	var mergedEvts []ChatEvent
+	if includeEvents {
+		seenSeq := make(map[int64]struct{}, len(coldEvents)+len(hotEvts))
+		mergedEvts = make([]ChatEvent, 0, len(coldEvents)+len(hotEvts))
+		for _, ev := range coldEvents {
+			if _, dup := seenSeq[ev.Seq]; dup {
+				continue
+			}
+			seenSeq[ev.Seq] = struct{}{}
+			mergedEvts = append(mergedEvts, ev)
+		}
+		for _, ev := range hotEvts {
+			if _, dup := seenSeq[ev.Seq]; dup {
+				continue
+			}
+			seenSeq[ev.Seq] = struct{}{}
+			mergedEvts = append(mergedEvts, ev)
+		}
+		if len(mergedEvts) > limit {
+			mergedEvts = mergedEvts[:limit]
+		}
 	}
 
-	hotMsgIDs := make(map[string]struct{}, len(hotMsgs))
-	for _, m := range hotMsgs {
-		hotMsgIDs[m.MessageID] = struct{}{}
-	}
-	s.enrichMessages(ctx, room.ID, viewerParticipantID, coldMsgs)
-	mergedMsgs := make([]MessageView, 0, len(coldMsgs)+len(hotMsgs))
-	for _, m := range coldMsgs {
-		if _, inHot := hotMsgIDs[m.MessageID]; inHot {
-			continue
+	var mergedMsgs []MessageView
+	if includeMessages {
+		hotMsgIDs := make(map[string]struct{}, len(hotMsgs))
+		for _, m := range hotMsgs {
+			hotMsgIDs[m.MessageID] = struct{}{}
 		}
-		mergedMsgs = append(mergedMsgs, m)
-	}
-	mergedMsgs = append(mergedMsgs, hotMsgs...)
-	if len(mergedMsgs) > limit {
-		mergedMsgs = mergedMsgs[:limit]
+		s.enrichMessages(ctx, room.ID, viewerParticipantID, coldMsgs)
+		mergedMsgs = make([]MessageView, 0, len(coldMsgs)+len(hotMsgs))
+		for _, m := range coldMsgs {
+			if _, inHot := hotMsgIDs[m.MessageID]; inHot {
+				continue
+			}
+			mergedMsgs = append(mergedMsgs, m)
+		}
+		mergedMsgs = append(mergedMsgs, hotMsgs...)
+		if len(mergedMsgs) > limit {
+			mergedMsgs = mergedMsgs[:limit]
+		}
 	}
 	return mergedEvts, mergedMsgs, maxSeq, nil
+}
+
+// GetMessageWithArchive fetches a single message by ID from hot storage, falling
+// back to sealed cold segments when the room has evicted history.
+func (s *Store) GetMessageWithArchive(ctx context.Context, room Room, messageID, viewerParticipantID string, sharedOnly bool, blobs BlobStore, segCache *SegmentCache) (MessageView, error) {
+	msg, err := s.GetMessage(ctx, room.ID, messageID, viewerParticipantID, sharedOnly)
+	if !errors.Is(err, ErrNotFound) {
+		return msg, err
+	}
+	if room.EvictedThroughSeq <= 0 {
+		return MessageView{}, ErrNotFound
+	}
+	hidden, hErr := s.ListHiddenMessageIDs(ctx, room.ID, viewerParticipantID)
+	if hErr != nil {
+		return MessageView{}, hErr
+	}
+	if hidden[messageID] {
+		return MessageView{}, ErrNotFound
+	}
+	segs, sErr := s.ListSealedSegments(ctx, room.ID)
+	if sErr != nil || len(segs) == 0 {
+		return MessageView{}, ErrNotFound
+	}
+	var matchingEvts []ChatEvent
+	for i := len(segs) - 1; i >= 0; i-- {
+		seg := segs[i]
+		evts, fErr := segCache.FetchSegmentEvents(ctx, room.WorkspaceID, seg, blobs)
+		if fErr != nil {
+			continue
+		}
+		for _, ev := range evts {
+			if ev.MessageID == messageID {
+				matchingEvts = append(matchingEvts, ev)
+			}
+		}
+	}
+	if len(matchingEvts) == 0 {
+		return MessageView{}, ErrNotFound
+	}
+	softDeletes, sdErr := s.ListSoftDeletedMessages(ctx, room.ID)
+	if sdErr != nil {
+		return MessageView{}, sdErr
+	}
+	projected := projectSegmentEventsToMessages(matchingEvts, softDeletes, hidden, sharedOnly)
+	if len(projected) == 0 {
+		return MessageView{}, ErrNotFound
+	}
+	s.enrichMessages(ctx, room.ID, viewerParticipantID, projected)
+	return projected[0], nil
 }
 
 // SweepAutoArchiveSegments seals and evicts cold segments for open rooms that
