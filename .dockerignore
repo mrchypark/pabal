@@ -1,0 +1,7 @@
+.git
+.github
+.pabal
+data
+*.test
+*.out
+.DS_Store

@@ -53,6 +53,17 @@ Workspace requests are authorized through the pluggable `Authorizer` interface b
 go run ./cmd/pabal
 ```
 
+## Docker Images (GHCR)
+
+Multi-architecture (`linux/amd64`, `linux/arm64`) images are published to `ghcr.io/mrchypark/pabal` with separate Rhiza object-storage backend variants:
+
+| Variant | Build Tags | Image Tag Example |
+| --- | --- | --- |
+| Local / No object storage | _(none)_ | `ghcr.io/mrchypark/pabal:latest` |
+| S3 | `-tags s3` | `ghcr.io/mrchypark/pabal:latest-s3` |
+| GCS | `-tags gcs` | `ghcr.io/mrchypark/pabal:latest-gcs` |
+| Azure Blob | `-tags azure` | `ghcr.io/mrchypark/pabal:latest-az` |
+
 ## License
 
 MIT

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -219,6 +220,42 @@ func OpenLocalRhiza(ctx context.Context, dir string) (*RhizaStore, error) {
 		return nil, fmt.Errorf("open rhiza: %w", err)
 	}
 	return NewRhizaStore(ctx, directRhizaApp{DB: db}, true)
+}
+
+// OpenRhizaFromEnv opens Rhiza from managedruntime or RHIZA_* environment
+// variables when configured, falling back to an embedded local store at defaultDir.
+func OpenRhizaFromEnv(ctx context.Context, defaultDir string) (*RhizaStore, error) {
+	if app, err := managedruntime.OpenAppFromEnvironment(ctx); err == nil && app != nil {
+		return NewRhizaStore(ctx, app, false)
+	}
+	hasRhizaEnv := false
+	for _, key := range []string{"RHIZA_DATA_DIR", "RHIZA_CLUSTER_MEMBERS", "RHIZA_OBJSTORE_PROVIDER", "RHIZA_OBJSTORE_BUCKET"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			hasRhizaEnv = true
+			break
+		}
+	}
+	if !hasRhizaEnv {
+		return OpenLocalRhiza(ctx, defaultDir)
+	}
+	cfg, err := rhiza.ConfigFromEnv()
+	if err != nil {
+		return nil, fmt.Errorf("rhiza config from env: %w", err)
+	}
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		cfg.DataDir = defaultDir
+	}
+	if len(cfg.Members) == 0 {
+		cfg.Local = true
+		if strings.TrimSpace(cfg.NodeID) == "" {
+			cfg.NodeID = "pabal-1"
+		}
+	}
+	db, err := rhiza.Open(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("open rhiza from env: %w", err)
+	}
+	return NewRhizaStore(ctx, directRhizaApp{DB: db}, cfg.Local)
 }
 
 // NewRhizaStore wraps an existing managedruntime.App (or *rhiza.DB via WrapRhizaDB)

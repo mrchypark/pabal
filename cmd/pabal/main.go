@@ -21,7 +21,7 @@ func main() {
 	if dataDir == "" {
 		dataDir = ".pabal/rhiza"
 	}
-	store, err := pabal.OpenLocalRhiza(ctx, dataDir)
+	store, err := pabal.OpenRhizaFromEnv(ctx, dataDir)
 	if err != nil {
 		log.Fatalf("open rhiza store: %v", err)
 	}
