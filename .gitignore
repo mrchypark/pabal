@@ -1,5 +1,6 @@
 # Binaries
 /pabal
+/dist/
 *.exe
 *.out
 *.test

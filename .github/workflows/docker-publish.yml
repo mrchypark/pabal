@@ -25,51 +25,58 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - run: go vet ./...
-      - run: go test -race -count=1 ./...
-
-  docker:
-    needs: test
-    if: github.event_name == 'release' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+  build-and-publish:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-      attestations: write
-      id-token: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: base
-            build_tags: ""
-            suffix: ""
-          - variant: s3
-            build_tags: "s3"
-            suffix: "-s3"
-          - variant: gcs
-            build_tags: "gcs"
-            suffix: "-gcs"
-          - variant: az
-            build_tags: "azure"
-            suffix: "-az"
+    env:
+      GOFLAGS: "-mod=readonly"
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Cross-compile all variants natively (amd64 & arm64, zero QEMU)
+        if: github.event_name == 'release' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          build_one() {
+            local variant="$1" tags="$2" arch="$3"
+            mkdir -p "dist/${variant}/${arch}"
+            if [ -n "$tags" ]; then
+              GOOS=linux GOARCH="$arch" go build -tags "$tags" -trimpath -buildvcs=false -ldflags='-s -w' -o "dist/${variant}/${arch}/pabal" ./cmd/pabal
+            else
+              GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags='-s -w' -o "dist/${variant}/${arch}/pabal" ./cmd/pabal
+            fi
+          }
+          build_one base  ""      amd64 &
+          build_one base  ""      arm64 &
+          build_one s3    "s3"    amd64 &
+          build_one s3    "s3"    arm64 &
+          wait
+          build_one gcs   "gcs"   amd64 &
+          build_one gcs   "gcs"   arm64 &
+          build_one az    "azure" amd64 &
+          build_one az    "azure" arm64 &
+          wait
+          ls -lh dist/*/*/pabal
 
       - name: Set up Docker Buildx
+        if: github.event_name == 'release' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
@@ -80,30 +87,57 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          flavor: |
-            latest=false
-            suffix=${{ matrix.suffix }}
-          tags: |
-            type=semver,pattern=v{{version}},enable=${{ github.event_name == 'release' }}
-            type=semver,pattern=v{{major}}.{{minor}},enable=${{ github.event_name == 'release' }}
-            type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
+      - name: Package and publish versioned multi-arch images (scratch)
+        if: github.event_name == 'release' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+          TAG="${RELEASE_TAG:-$INPUT_TAG}"
+          PUSH_FLAG=""
+          if [ "$EVENT_NAME" = "release" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -z "$TAG" ]; then
+              echo "Version tag is required for publish" >&2
+              exit 1
+            fi
+            PUSH_FLAG="--push"
+          fi
 
-      - name: Build and push (${{ matrix.variant }})
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            GO_BUILD_TAGS=${{ matrix.build_tags }}
-          cache-from: type=gha,scope=pabal-${{ matrix.variant }}
-          cache-to: type=gha,mode=max,scope=pabal-${{ matrix.variant }}
+          MINOR_TAG=""
+          if [[ "$TAG" =~ ^(v[0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            MINOR_TAG="${BASH_REMATCH[1]}"
+          fi
+
+          package_variant() {
+            local variant="$1" suffix="$2"
+            local args=(
+              --file ./Dockerfile
+              --target prebuilt
+              --platform linux/amd64,linux/arm64
+              --build-arg "PREBUILT_DIR=dist/${variant}"
+              --label "org.opencontainers.image.source=https://github.com/${REPO}"
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}"
+            )
+            if [ -n "$TAG" ]; then
+              args+=(--tag "${IMAGE}:${TAG}${suffix}")
+              args+=(--label "org.opencontainers.image.version=${TAG}")
+            else
+              args+=(--tag "${IMAGE}:pr-check${suffix}")
+            fi
+            if [ -n "$MINOR_TAG" ]; then
+              args+=(--tag "${IMAGE}:${MINOR_TAG}${suffix}")
+            fi
+            if [ -n "$PUSH_FLAG" ]; then
+              args+=("$PUSH_FLAG")
+            fi
+            docker buildx build "${args[@]}" .
+          }
+
+          package_variant base ""
+          package_variant s3   "-s3"
+          package_variant gcs  "-gcs"
+          package_variant az   "-az"
