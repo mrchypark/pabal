@@ -55,14 +55,14 @@ go run ./cmd/pabal
 
 ## Docker Images (GHCR)
 
-Multi-architecture (`linux/amd64`, `linux/arm64`) images are published to `ghcr.io/mrchypark/pabal` with separate Rhiza object-storage backend variants:
+Multi-architecture (`linux/amd64`, `linux/arm64`) versioned images are published to `ghcr.io/mrchypark/pabal` on GitHub Release with separate Rhiza object-storage backend variants (no `latest` tag):
 
-| Variant | Build Tags | Image Tag Example |
+| Variant | Build Tags | Image Tag Example (`v0.1.0`) |
 | --- | --- | --- |
-| Local / No object storage | _(none)_ | `ghcr.io/mrchypark/pabal:latest` |
-| S3 | `-tags s3` | `ghcr.io/mrchypark/pabal:latest-s3` |
-| GCS | `-tags gcs` | `ghcr.io/mrchypark/pabal:latest-gcs` |
-| Azure Blob | `-tags azure` | `ghcr.io/mrchypark/pabal:latest-az` |
+| Local / No object storage | _(none)_ | `ghcr.io/mrchypark/pabal:v0.1.0` |
+| S3 | `-tags s3` | `ghcr.io/mrchypark/pabal:v0.1.0-s3` |
+| GCS | `-tags gcs` | `ghcr.io/mrchypark/pabal:v0.1.0-gcs` |
+| Azure Blob | `-tags azure` | `ghcr.io/mrchypark/pabal:v0.1.0-az` |
 
 ## License
 
