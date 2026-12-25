@@ -99,6 +99,7 @@ type AgentInvokeRequest struct {
 	WorkspaceID     string
 	RoomID          string
 	SessionKey      string
+	ConnectionID    string
 	Actor           Actor
 	Prompt          string
 	ParentMessageID string

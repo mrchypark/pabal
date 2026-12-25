@@ -154,25 +154,31 @@ func (l *guestRateLimiter) allow(key string, maxPerMin int) bool {
 
 // ServerConfig wires dependencies into a pabal HTTP/SSE Server.
 type ServerConfig struct {
-	Rhiza      *RhizaStore
-	Blobs      BlobStore
-	Authorizer Authorizer
-	Sink       EventSink
-	Alerts     AlertDispatcher
-	Agent      AgentInvoker
-	Archive    ArchiveConfig
+	Rhiza            *RhizaStore
+	Blobs            BlobStore
+	Authorizer       Authorizer
+	Sink             EventSink
+	Alerts           AlertDispatcher
+	Agent            AgentInvoker
+	Archive          ArchiveConfig
+	InviteURLPrefix  string
+	GuestCookieName  string
+	GuestTokenHeader string
 }
 
 // Server serves pabal's HTTP and SSE chat endpoints.
 type Server struct {
-	Store    *Store
-	Blobs    BlobStore
-	SegCache *SegmentCache
-	Authz    Authorizer
-	Alerts   AlertDispatcher
-	Agent    AgentInvoker
-	hub      *roomHub
-	limiter  *guestRateLimiter
+	Store            *Store
+	Blobs            BlobStore
+	SegCache         *SegmentCache
+	Authz            Authorizer
+	Alerts           AlertDispatcher
+	Agent            AgentInvoker
+	inviteURLPrefix  string
+	guestCookieName  string
+	guestTokenHeader string
+	hub              *roomHub
+	limiter          *guestRateLimiter
 }
 
 // NewServer constructs a pabal Server with a daramjwee + Rhiza SegmentCache.
@@ -199,15 +205,26 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if alerts == nil && cfg.Sink != nil {
 		alerts = &WebhookAlertDispatcher{Sink: cfg.Sink}
 	}
+	cookieName := strings.TrimSpace(cfg.GuestCookieName)
+	if cookieName == "" {
+		cookieName = GuestCookieName
+	}
+	tokenHeader := strings.TrimSpace(cfg.GuestTokenHeader)
+	if tokenHeader == "" {
+		tokenHeader = GuestTokenHeader
+	}
 	return &Server{
-		Store:    st,
-		Blobs:    cfg.Blobs,
-		SegCache: segCache,
-		Authz:    cfg.Authorizer,
-		Alerts:   alerts,
-		Agent:    cfg.Agent,
-		hub:      newRoomHub(),
-		limiter:  newGuestRateLimiter(),
+		Store:            st,
+		Blobs:            cfg.Blobs,
+		SegCache:         segCache,
+		Authz:            cfg.Authorizer,
+		Alerts:           alerts,
+		Agent:            cfg.Agent,
+		inviteURLPrefix:  cfg.InviteURLPrefix,
+		guestCookieName:  cookieName,
+		guestTokenHeader: tokenHeader,
+		hub:              newRoomHub(),
+		limiter:          newGuestRateLimiter(),
 	}, nil
 }
 
@@ -343,6 +360,16 @@ func (s *Server) dispatchAlertsAsync(roomID string, evt ChatEvent) {
 	s.Alerts.DispatchChatAlert(ctx, room, evt, targets)
 }
 
+// ServeWorkspace handles /api/v1/workspaces/{workspace_id}/chats... requests.
+func (s *Server) ServeWorkspace(w http.ResponseWriter, r *http.Request) {
+	s.serveWorkspace(w, r)
+}
+
+// ServeGuest handles /api/v1/chats/guest/... requests.
+func (s *Server) ServeGuest(w http.ResponseWriter, r *http.Request, allowInternal bool) {
+	s.serveGuest(w, r, allowInternal)
+}
+
 func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 	workspaceID, tail, ok := parseWorkspaceChatsPath(r.URL.Path)
 	if !ok {
@@ -350,7 +377,15 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, err := s.Authz.AuthorizeWorkspace(r.Context(), r, workspaceID)
-	if err != nil || strings.TrimSpace(actor.Subject) == "" {
+	if err != nil {
+		if errors.Is(err, ErrForbidden) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if strings.TrimSpace(actor.Subject) == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -371,6 +406,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			var req struct {
 				Title      string   `json:"title"`
 				Scope      string   `json:"scope"`
+				Direct     bool     `json:"direct"`
 				MemberRefs []string `json:"member_refs"`
 			}
 			if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
@@ -382,6 +418,21 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, err)
 				return
 			}
+			if req.Direct && scope == RoomScopeInternalPrivate && len(req.MemberRefs) == 1 {
+				targetRef := strings.TrimSpace(req.MemberRefs[0])
+				if targetRef != "" && targetRef != actor.Subject {
+					if existing, found, fErr := s.Store.FindDirectPrivateRoom(r.Context(), workspaceID, actor.Subject, targetRef); fErr == nil && found {
+						writeJSON(w, http.StatusOK, map[string]any{
+							"room":     existing,
+							"existing": true,
+						})
+						return
+					}
+					if strings.TrimSpace(req.Title) == "" {
+						req.Title = targetRef
+					}
+				}
+			}
 			room, inv, rawTok, err := s.Store.CreateRoomWithScope(r.Context(), workspaceID, req.Title, scope, actor.Subject, actor.DisplayName, req.MemberRefs)
 			if err != nil {
 				writeErr(w, err)
@@ -391,6 +442,9 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			if room.Scope.AllowsExternalInvites() && rawTok != "" {
 				resp["invite_id"] = inv.InviteID
 				resp["invite_token"] = rawTok
+				if s.inviteURLPrefix != "" {
+					resp["invite_url"] = s.inviteURLPrefix + rawTok
+				}
 			}
 			writeJSON(w, http.StatusCreated, resp)
 		default:
@@ -443,6 +497,44 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 		s.handleUploadAttachment(w, r, workspaceID, roomID, part.ParticipantID, actor.Subject)
 	case r.Method == http.MethodGet && strings.HasPrefix(action, "attachments/"):
 		s.handleDownloadAttachment(w, r, workspaceID, roomID, strings.TrimPrefix(action, "attachments/"), false)
+	case r.Method == http.MethodGet && action == "extracted":
+		items, err := s.Store.ListExtractedItems(r.Context(), roomID, part.PartyID, false)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	case r.Method == http.MethodPost && action == "extracted":
+		var req struct {
+			Kind       ExtractedKind `json:"kind"`
+			Visibility Visibility    `json:"visibility"`
+			Title      string        `json:"title"`
+			Body       string        `json:"body"`
+			DueAt      string        `json:"due_at"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		if req.Kind == "" {
+			req.Kind = ExtractedTodo
+		}
+		if req.Visibility == "" {
+			req.Visibility = VisibilityPartyPrivate
+		}
+		item, err := s.Store.CreateExtractedItem(r.Context(), roomID, req.Kind, req.Visibility, part.PartyID, req.Title, req.Body, req.DueAt)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"item": item})
+	case r.Method == http.MethodPost && action == "extract":
+		items, err := s.Store.ExtractItemsFromRoom(r.Context(), roomID, part.PartyID)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
 	case r.Method == http.MethodPost && action == "members":
 		var req struct {
 			PrincipalRef string `json:"principal_ref"`
@@ -458,6 +550,45 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"participant": added})
+	case r.Method == http.MethodGet && action == "invites":
+		invites, err := s.Store.ListInvites(r.Context(), workspaceID, roomID)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"invites": invites})
+	case r.Method == http.MethodPost && action == "invites":
+		if part.Role != RoleOwner {
+			http.Error(w, "only room owners may create invites", http.StatusForbidden)
+			return
+		}
+		var req struct {
+			TTLHours int `json:"ttl_hours"`
+		}
+		if r.Body != nil {
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, "invalid JSON", http.StatusBadRequest)
+				return
+			}
+		}
+		var ttl time.Duration
+		if req.TTLHours > 0 {
+			ttl = time.Duration(req.TTLHours) * time.Hour
+		}
+		inv, rawTok, err := s.Store.CreateInvite(r.Context(), workspaceID, roomID, actor.Subject, ttl)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		resp := map[string]any{
+			"invite":       inv,
+			"invite_id":    inv.InviteID,
+			"invite_token": rawTok,
+		}
+		if s.inviteURLPrefix != "" {
+			resp["invite_url"] = s.inviteURLPrefix + rawTok
+		}
+		writeJSON(w, http.StatusCreated, resp)
 	case r.Method == http.MethodPost && action == "invites/revoke":
 		if part.Role != RoleOwner {
 			http.Error(w, "only room owners may revoke invites", http.StatusForbidden)
@@ -496,14 +627,23 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": pins})
 	case r.Method == http.MethodGet && action == "search":
+		rm, err := s.Store.GetRoomByID(r.Context(), roomID)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
 		msgs, err := s.Store.SearchMessages(r.Context(), roomID, part.ParticipantID, r.URL.Query().Get("q"), false)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"room_title":            rm.Title,
+			"messages":              msgs,
+			"viewer_participant_id": part.ParticipantID,
+		})
 	case r.Method == http.MethodGet && action == "participants":
-		profiles, err := s.Store.ListParticipantProfiles(r.Context(), roomID)
+		profiles, err := s.Store.ListParticipantProfilesForViewer(r.Context(), roomID, true)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -642,12 +782,7 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 	roomID := parts[0]
 	action := strings.Join(parts[1:], "/")
 
-	guestTok := ""
-	if c, err := r.Cookie(GuestCookieName); err == nil && c.Value != "" {
-		guestTok = c.Value
-	} else {
-		guestTok = strings.TrimSpace(r.Header.Get(GuestTokenHeader))
-	}
+	guestTok := s.extractGuestToken(r)
 	part, err := s.Store.AuthenticateGuest(r.Context(), roomID, guestTok)
 	if err != nil {
 		writeErr(w, err)
@@ -678,6 +813,13 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 		s.handleUploadAttachment(w, r, room.WorkspaceID, roomID, part.ParticipantID, part.ParticipantID)
 	case r.Method == http.MethodGet && strings.HasPrefix(action, "attachments/"):
 		s.handleDownloadAttachment(w, r, room.WorkspaceID, roomID, strings.TrimPrefix(action, "attachments/"), true)
+	case r.Method == http.MethodGet && action == "extracted":
+		items, err := s.Store.ListExtractedItems(r.Context(), roomID, "", true)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 	case r.Method == http.MethodPost && action == "notifications":
 		s.handleUpdateNotificationPolicy(w, r, roomID, part.ParticipantID)
 	case r.Method == http.MethodPost && action == "read":
@@ -699,9 +841,13 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"room_title":            room.Title,
+			"messages":              msgs,
+			"viewer_participant_id": part.ParticipantID,
+		})
 	case r.Method == http.MethodGet && action == "participants":
-		profiles, err := s.Store.ListParticipantProfiles(r.Context(), roomID)
+		profiles, err := s.Store.ListParticipantProfilesForViewer(r.Context(), roomID, false)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -713,6 +859,30 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) extractGuestToken(r *http.Request) string {
+	if s.guestCookieName != "" {
+		if c, err := r.Cookie(s.guestCookieName); err == nil && c.Value != "" {
+			return c.Value
+		}
+	}
+	if s.guestCookieName != GuestCookieName {
+		if c, err := r.Cookie(GuestCookieName); err == nil && c.Value != "" {
+			return c.Value
+		}
+	}
+	if s.guestTokenHeader != "" {
+		if tok := strings.TrimSpace(r.Header.Get(s.guestTokenHeader)); tok != "" {
+			return tok
+		}
+	}
+	if s.guestTokenHeader != GuestTokenHeader {
+		if tok := strings.TrimSpace(r.Header.Get(GuestTokenHeader)); tok != "" {
+			return tok
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleInvokeAgent(w http.ResponseWriter, r *http.Request, workspaceID, roomID string, actor Actor) {
@@ -739,6 +909,7 @@ func (s *Server) handleInvokeAgent(w http.ResponseWriter, r *http.Request, works
 	}
 	var req struct {
 		Prompt          string `json:"prompt"`
+		ConnectionID    string `json:"connection_id"`
 		ParentMessageID string `json:"parent_message_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
@@ -758,6 +929,7 @@ func (s *Server) handleInvokeAgent(w http.ResponseWriter, r *http.Request, works
 		WorkspaceID:     workspaceID,
 		RoomID:          roomID,
 		SessionKey:      sessionKey,
+		ConnectionID:    strings.TrimSpace(req.ConnectionID),
 		Actor:           actor,
 		Prompt:          prompt,
 		ParentMessageID: req.ParentMessageID,

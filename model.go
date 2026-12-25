@@ -313,6 +313,7 @@ type ParticipantProfile struct {
 	Kind          ParticipantKind `json:"kind"`
 	Role          ParticipantRole `json:"role"`
 	PartyID       string          `json:"party_id"`
+	PrincipalRef  string          `json:"principal_ref,omitempty"`
 	Claimed       bool            `json:"claimed"`
 	JoinedAt      string          `json:"joined_at"`
 }

@@ -575,11 +575,15 @@ func (s *Store) AddInternalMember(ctx context.Context, workspaceID, roomID, acto
 }
 
 func (s *Store) ListParticipantProfiles(ctx context.Context, roomID string) ([]ParticipantProfile, error) {
+	return s.ListParticipantProfilesForViewer(ctx, roomID, false)
+}
+
+func (s *Store) ListParticipantProfilesForViewer(ctx context.Context, roomID string, includePrincipalRef bool) ([]ParticipantProfile, error) {
 	if !ValidID(roomID) {
 		return nil, ErrInvalidInput
 	}
 	res, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
-		SQL:         `SELECT participant_id, display_name, kind, role, party_id, COALESCE(claimed_at, ''), created_at FROM pabal_chat_participants WHERE room_id = ? AND revoked_at = '' ORDER BY created_at ASC`,
+		SQL:         `SELECT participant_id, display_name, kind, role, party_id, principal_ref, COALESCE(claimed_at, ''), created_at FROM pabal_chat_participants WHERE room_id = ? AND revoked_at = '' ORDER BY created_at ASC`,
 		Args:        []any{roomID},
 		Consistency: s.rhiza.readConsistency(),
 	})
@@ -588,17 +592,23 @@ func (s *Store) ListParticipantProfiles(ctx context.Context, roomID string) ([]P
 	}
 	out := make([]ParticipantProfile, 0, len(res.Rows))
 	for _, r := range res.Rows {
-		if len(r) < 7 {
+		if len(r) < 8 {
 			continue
+		}
+		kind := ParticipantKind(asString(r[2]))
+		principalRef := ""
+		if includePrincipalRef && kind == ParticipantMember {
+			principalRef = asString(r[5])
 		}
 		out = append(out, ParticipantProfile{
 			ParticipantID: asString(r[0]),
 			DisplayName:   strings.TrimSpace(asString(r[1])),
-			Kind:          ParticipantKind(asString(r[2])),
+			Kind:          kind,
 			Role:          ParticipantRole(asString(r[3])),
 			PartyID:       asString(r[4]),
-			Claimed:       asString(r[5]) != "",
-			JoinedAt:      asString(r[6]),
+			PrincipalRef:  principalRef,
+			Claimed:       asString(r[6]) != "",
+			JoinedAt:      asString(r[7]),
 		})
 	}
 	return out, nil
@@ -1603,4 +1613,302 @@ func (s *Store) ClaimGuestParticipant(ctx context.Context, roomID, rawGuestToken
 	part.PrincipalRef = principalRef
 	part.ClaimedAt = now
 	return part, newClaimedToken, nil
+}
+
+// FindDirectPrivateRoom returns an existing open 2-person internal_private room shared by both members.
+func (s *Store) FindDirectPrivateRoom(ctx context.Context, workspaceID, actorPrincipalRef, targetPrincipalRef string) (Room, bool, error) {
+	actorPrincipalRef = strings.TrimSpace(actorPrincipalRef)
+	targetPrincipalRef = strings.TrimSpace(targetPrincipalRef)
+	if !ValidID(workspaceID) || actorPrincipalRef == "" || targetPrincipalRef == "" || actorPrincipalRef == targetPrincipalRef {
+		return Room{}, false, nil
+	}
+	res, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
+		SQL: `SELECT r.id, r.workspace_id, r.title, r.status, r.scope, r.last_seq, r.evicted_through_seq, r.session_epoch, r.attachment_bytes_total, r.archived_at, r.deleted_at, r.created_by, r.created_at
+FROM pabal_chat_rooms r
+WHERE r.workspace_id = ?
+  AND r.status = 'open'
+  AND r.scope = 'internal_private'
+  AND EXISTS (
+    SELECT 1 FROM pabal_chat_participants p1
+    WHERE p1.room_id = r.id AND p1.principal_ref = ? AND p1.kind = 'member' AND p1.revoked_at = ''
+  )
+  AND EXISTS (
+    SELECT 1 FROM pabal_chat_participants p2
+    WHERE p2.room_id = r.id AND p2.principal_ref = ? AND p2.kind = 'member' AND p2.revoked_at = ''
+  )
+  AND (
+    SELECT COUNT(*) FROM pabal_chat_participants pa
+    WHERE pa.room_id = r.id AND pa.kind = 'member' AND pa.revoked_at = ''
+  ) = 2
+ORDER BY r.created_at DESC
+LIMIT 1`,
+		Args:        []any{workspaceID, actorPrincipalRef, targetPrincipalRef},
+		Consistency: s.rhiza.readConsistency(),
+	})
+	if err != nil {
+		return Room{}, false, fmt.Errorf("find direct private room: %w", err)
+	}
+	if len(res.Rows) == 0 {
+		return Room{}, false, nil
+	}
+	rm, err := scanRoomRow(res.Rows[0])
+	if err != nil {
+		return Room{}, false, err
+	}
+	return rm, true, nil
+}
+
+// ListInvites returns invite records for an external room (internal rooms return ErrForbidden).
+func (s *Store) ListInvites(ctx context.Context, workspaceID, roomID string) ([]Invite, error) {
+	room, err := s.GetRoom(ctx, workspaceID, roomID)
+	if err != nil {
+		return nil, err
+	}
+	if !room.Scope.AllowsExternalInvites() {
+		return nil, fmt.Errorf("%w: external invites are only available for external rooms", ErrForbidden)
+	}
+	res, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
+		SQL:         `SELECT invite_id, room_id, expires_at, revoked_at, created_by, created_at FROM pabal_chat_invites WHERE room_id = ? ORDER BY created_at DESC LIMIT 50`,
+		Args:        []any{room.ID},
+		Consistency: s.rhiza.readConsistency(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list chat invites: %w", err)
+	}
+	invites := make([]Invite, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		if len(row) < 6 {
+			continue
+		}
+		invites = append(invites, Invite{
+			InviteID:  asString(row[0]),
+			RoomID:    asString(row[1]),
+			ExpiresAt: asString(row[2]),
+			RevokedAt: asString(row[3]),
+			CreatedBy: asString(row[4]),
+			CreatedAt: asString(row[5]),
+		})
+	}
+	return invites, nil
+}
+
+// CreateInvite issues a new guest invite token for an open external room.
+func (s *Store) CreateInvite(ctx context.Context, workspaceID, roomID, actor string, ttl time.Duration) (Invite, string, error) {
+	room, err := s.GetRoom(ctx, workspaceID, roomID)
+	if err != nil {
+		return Invite{}, "", err
+	}
+	if room.Status != RoomOpen {
+		return Invite{}, "", fmt.Errorf("%w: room is not open", ErrConflict)
+	}
+	if !room.Scope.AllowsExternalInvites() {
+		return Invite{}, "", fmt.Errorf("%w: external invites cannot be issued for internal rooms", ErrForbidden)
+	}
+	if ttl <= 0 {
+		ttl = 7 * 24 * time.Hour
+	} else if ttl < time.Hour {
+		ttl = time.Hour
+	} else if ttl > 30*24*time.Hour {
+		ttl = 30 * 24 * time.Hour
+	}
+	inviteID, err := newRandomID("inv")
+	if err != nil {
+		return Invite{}, "", err
+	}
+	rawToken, tokenHash, err := NewCSPRNGToken()
+	if err != nil {
+		return Invite{}, "", err
+	}
+	now := s.nowRFC3339()
+	expiresAt := time.Now().UTC().Add(ttl).Format(time.RFC3339Nano)
+	res, err := s.rhiza.db.Execute(ctx, rhiza.ExecuteRequest{
+		RequestID: requestID("chat-create-invite", HashToken(inviteID)[:16]),
+		Statements: []rhiza.SQLStatement{{
+			SQL:                  `INSERT INTO pabal_chat_invites(invite_id,room_id,token_hash,expires_at,revoked_at,created_by,created_at) SELECT ?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM pabal_chat_rooms WHERE id = ? AND status = 'open')`,
+			Args:                 []any{inviteID, room.ID, tokenHash, expiresAt, "", actor, now, room.ID},
+			ExpectedRowsAffected: int64Ptr(1),
+		}},
+	})
+	if err != nil {
+		return Invite{}, "", fmt.Errorf("create chat invite: %w", err)
+	}
+	if res.Status != rhiza.MutationCommitted {
+		return Invite{}, "", fmt.Errorf("%w: invite create rejected (%s)", ErrConflict, res.Status)
+	}
+	s.emit(ctx, "chat.invite.created", workspaceID, room.ID, actor, "chat:invite:create:"+inviteID)
+	return Invite{
+		InviteID:  inviteID,
+		RoomID:    room.ID,
+		ExpiresAt: expiresAt,
+		CreatedBy: actor,
+		CreatedAt: now,
+	}, rawToken, nil
+}
+
+func validExtractedKind(kind ExtractedKind) bool {
+	return kind == ExtractedTodo || kind == ExtractedSchedule || kind == ExtractedSummary
+}
+
+func (s *Store) CreateExtractedItem(ctx context.Context, roomID string, kind ExtractedKind, visibility Visibility, partyID, title, body, dueAt string) (ExtractedItem, error) {
+	if !ValidID(roomID) || strings.TrimSpace(partyID) == "" || !validExtractedKind(kind) {
+		return ExtractedItem{}, ErrInvalidInput
+	}
+	cleanTitle, err := ValidateTitle(title)
+	if err != nil {
+		return ExtractedItem{}, err
+	}
+	if len(body) > MaxBodyBytes || len(dueAt) > 64 {
+		return ExtractedItem{}, fmt.Errorf("%w: body or due_at exceeds limit", ErrInvalidInput)
+	}
+	if visibility != VisibilityShared && visibility != VisibilityPartyPrivate {
+		return ExtractedItem{}, fmt.Errorf("%w: invalid visibility", ErrInvalidInput)
+	}
+	room, err := s.GetRoomByID(ctx, roomID)
+	if err != nil {
+		return ExtractedItem{}, err
+	}
+	if room.Status != RoomOpen {
+		return ExtractedItem{}, fmt.Errorf("%w: room is closed", ErrConflict)
+	}
+	itemID, err := newRandomID("ext")
+	if err != nil {
+		return ExtractedItem{}, err
+	}
+	now := s.nowRFC3339()
+	res, err := s.rhiza.db.Execute(ctx, rhiza.ExecuteRequest{
+		RequestID: requestID("chat-ext", HashToken(itemID)[:16]),
+		Statements: []rhiza.SQLStatement{{
+			SQL:  `INSERT INTO pabal_chat_extracted_items(id,room_id,kind,visibility,party_id,title,body,due_at,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			Args: []any{itemID, roomID, string(kind), string(visibility), partyID, cleanTitle, strings.TrimSpace(body), strings.TrimSpace(dueAt), "open", now},
+		}},
+	})
+	if err != nil || res.Status != rhiza.MutationCommitted {
+		return ExtractedItem{}, fmt.Errorf("insert extracted item: %w", err)
+	}
+	return ExtractedItem{
+		ID:         itemID,
+		RoomID:     roomID,
+		Kind:       kind,
+		Visibility: visibility,
+		PartyID:    partyID,
+		Title:      cleanTitle,
+		Body:       strings.TrimSpace(body),
+		DueAt:      strings.TrimSpace(dueAt),
+		Status:     "open",
+		CreatedAt:  now,
+	}, nil
+}
+
+func (s *Store) ListExtractedItems(ctx context.Context, roomID, requesterPartyID string, sharedOnly bool) ([]ExtractedItem, error) {
+	if !ValidID(roomID) {
+		return nil, ErrInvalidInput
+	}
+	if !sharedOnly && strings.TrimSpace(requesterPartyID) == "" {
+		return nil, fmt.Errorf("%w: requester party_id is required", ErrInvalidInput)
+	}
+	query := `SELECT id, room_id, kind, visibility, party_id, title, body, due_at, status, created_at FROM pabal_chat_extracted_items WHERE room_id = ? AND visibility = 'shared' ORDER BY created_at DESC LIMIT 100`
+	args := []any{roomID}
+	if !sharedOnly {
+		query = `SELECT id, room_id, kind, visibility, party_id, title, body, due_at, status, created_at FROM pabal_chat_extracted_items WHERE room_id = ? AND (visibility = 'shared' OR (visibility = 'party_private' AND party_id = ?)) ORDER BY created_at DESC LIMIT 100`
+		args = []any{roomID, requesterPartyID}
+	}
+	res, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
+		SQL:         query,
+		Args:        args,
+		Consistency: s.rhiza.readConsistency(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list extracted items: %w", err)
+	}
+	items := make([]ExtractedItem, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		items = append(items, ExtractedItem{
+			ID:         asString(row[0]),
+			RoomID:     asString(row[1]),
+			Kind:       ExtractedKind(asString(row[2])),
+			Visibility: Visibility(asString(row[3])),
+			PartyID:    asString(row[4]),
+			Title:      asString(row[5]),
+			Body:       asString(row[6]),
+			DueAt:      asString(row[7]),
+			Status:     asString(row[8]),
+			CreatedAt:  asString(row[9]),
+		})
+	}
+	return items, nil
+}
+
+// ExtractItemsFromRoom runs a 2-pass extraction over active messages in roomID.
+func (s *Store) ExtractItemsFromRoom(ctx context.Context, roomID, partyID string) ([]ExtractedItem, error) {
+	if s == nil || s.rhiza == nil || s.rhiza.db == nil {
+		return nil, fmt.Errorf("%w: store unavailable", ErrInvalidInput)
+	}
+	msgRes, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
+		SQL:         `SELECT message_id, visibility, body FROM pabal_chat_messages_view WHERE room_id = ? AND deleted_at = '' AND body != '' ORDER BY last_seq ASC LIMIT 200`,
+		Args:        []any{roomID},
+		Consistency: s.rhiza.readConsistency(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	existing, err := s.ListExtractedItems(ctx, roomID, partyID, false)
+	if err != nil {
+		return nil, err
+	}
+	seenTitles := make(map[string]struct{}, len(existing))
+	for _, it := range existing {
+		seenTitles[strings.TrimSpace(it.Title)] = struct{}{}
+	}
+	var created []ExtractedItem
+	for _, row := range msgRes.Rows {
+		if len(row) < 3 {
+			continue
+		}
+		body := strings.TrimSpace(asString(row[2]))
+		if body == "" {
+			continue
+		}
+		var (
+			kind  ExtractedKind
+			title string
+			vis   = VisibilityShared
+		)
+		switch {
+		case strings.HasPrefix(body, "[할 일] "):
+			kind = ExtractedTodo
+			title = strings.TrimSpace(strings.TrimPrefix(body, "[할 일] "))
+		case strings.HasPrefix(body, "[일정] "):
+			kind = ExtractedSchedule
+			title = strings.TrimSpace(strings.TrimPrefix(body, "[일정] "))
+		case strings.HasPrefix(body, "[요약] "):
+			kind = ExtractedSummary
+			title = strings.TrimSpace(strings.TrimPrefix(body, "[요약] "))
+		case strings.HasPrefix(body, "[내부] "):
+			kind = ExtractedSummary
+			title = strings.TrimSpace(strings.TrimPrefix(body, "[내부] "))
+			vis = VisibilityPartyPrivate
+		case strings.Contains(body, "점검") || strings.Contains(body, "확인 필요") || strings.Contains(body, "까지"):
+			kind = ExtractedTodo
+			title = truncateRunes(body, 80)
+		default:
+			continue
+		}
+		if asString(row[1]) == string(VisibilityPartyPrivate) || strings.Contains(body, "[내부]") {
+			vis = VisibilityPartyPrivate
+		}
+		title = truncateRunes(title, 120)
+		if title == "" {
+			continue
+		}
+		if _, dup := seenTitles[title]; dup {
+			continue
+		}
+		item, err := s.CreateExtractedItem(ctx, roomID, kind, vis, partyID, title, body, "")
+		if err != nil {
+			continue
+		}
+		seenTitles[title] = struct{}{}
+		created = append(created, item)
+	}
+	return created, nil
 }
