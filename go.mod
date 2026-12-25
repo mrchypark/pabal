@@ -4,6 +4,8 @@ go 1.27.5
 
 require (
 	github.com/go-kit/log v0.2.1
+	github.com/goccy/go-json v0.12.0
+	github.com/klauspost/compress v1.21.0
 	github.com/mrchypark/daramjwee v0.15.2
 	github.com/mrchypark/rhiza v0.54.2
 )
@@ -53,7 +55,6 @@ require (
 	github.com/go-logfmt/logfmt v0.6.1 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
-	github.com/goccy/go-json v0.12.0 // indirect
 	github.com/golang-jwt/jwt/v5 v5.4.0 // indirect
 	github.com/google/flatbuffers v26.12.11+incompatible // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
@@ -62,7 +63,6 @@ require (
 	github.com/googleapis/enterprise-certificate-proxy v0.3.26 // indirect
 	github.com/googleapis/gax-go/v2 v2.27.1 // indirect
 	github.com/jpillora/backoff v1.1.0 // indirect
-	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/klauspost/crc32 v1.3.0 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect

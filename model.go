@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"mime"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -39,8 +38,6 @@ var (
 	ErrMessageArchived = errors.New("chat message is archived and cannot be edited")
 	ErrRoomArchived    = errors.New("chat room is archived and read-only")
 )
-
-var safeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 var allowedAttachmentMIMEs = map[string]struct{}{
 	"image/png":       {},
@@ -249,6 +246,8 @@ type MessageView struct {
 	ParticipantKind   ParticipantKind `json:"participant_kind,omitempty"`
 	Visibility        Visibility      `json:"visibility"`
 	Body              string          `json:"body,omitempty"`
+	BodyBytes         int             `json:"body_bytes,omitempty"`
+	BodyTruncated     bool            `json:"body_truncated,omitempty"`
 	AttachmentAssetID string          `json:"attachment_asset_id,omitempty"`
 	AttachmentSHA256  string          `json:"attachment_sha256,omitempty"`
 	AttachmentName    string          `json:"attachment_name,omitempty"`
@@ -319,8 +318,23 @@ type ParticipantProfile struct {
 }
 
 // ValidID reports whether an identifier is safe for URL segments and SQL keys.
+// Equivalent to ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without regexp overhead.
 func ValidID(id string) bool {
-	return safeID.MatchString(id)
+	n := len(id)
+	if n == 0 || n > 128 {
+		return false
+	}
+	c0 := id[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < n; i++ {
+		c := id[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateTitle checks room title constraints.

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -179,6 +180,11 @@ type Server struct {
 	guestTokenHeader string
 	hub              *roomHub
 	limiter          *guestRateLimiter
+	respCache        *eventsResponseCache
+	metaCache        *authMetaCache
+	cacheEnabled     atomic.Bool
+	watchEpoch       atomic.Uint64
+	stopWatch        func()
 }
 
 // NewServer constructs a pabal Server with a daramjwee + Rhiza SegmentCache.
@@ -213,7 +219,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if tokenHeader == "" {
 		tokenHeader = GuestTokenHeader
 	}
-	return &Server{
+	srv := &Server{
 		Store:            st,
 		Blobs:            cfg.Blobs,
 		SegCache:         segCache,
@@ -225,12 +231,34 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		guestTokenHeader: tokenHeader,
 		hub:              newRoomHub(),
 		limiter:          newGuestRateLimiter(),
-	}, nil
+		respCache:        newEventsResponseCache(defaultResponseCacheBytes),
+		metaCache:        newAuthMetaCache(),
+	}
+	if cfg.Rhiza.local {
+		if ch, stop, wErr := cfg.Rhiza.WatchTables("pabal_chat_rooms", "pabal_chat_events", "pabal_chat_messages_view", "pabal_chat_reactions", "pabal_chat_pins", "pabal_chat_participants", "pabal_chat_hidden_messages", "pabal_chat_deleted_messages"); wErr == nil {
+			srv.stopWatch = stop
+			srv.cacheEnabled.Store(true)
+			go func() {
+				for range ch {
+					srv.watchEpoch.Add(1)
+				}
+				// Watch stream closed: fail safe by disabling local mutable caches.
+				srv.cacheEnabled.Store(false)
+			}()
+		}
+	}
+	return srv, nil
 }
 
 // Close releases cache and pub-sub resources.
 func (s *Server) Close() {
-	if s != nil && s.SegCache != nil {
+	if s == nil {
+		return
+	}
+	if s.stopWatch != nil {
+		s.stopWatch()
+	}
+	if s.SegCache != nil {
 		s.SegCache.Close()
 	}
 }
@@ -249,30 +277,27 @@ func (s *Server) Handler(allowInternal bool) http.Handler {
 	if allowInternal && s.SegCache != nil {
 		mux.HandleFunc(InternalCachePathPrefix, s.SegCache.ServeInternalCache)
 	}
-	return mux
+	return withRequestDecompression(mux)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if !s.Store.rhiza.Ready(r.Context()) {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unavailable"})
+		writeJSON(w, r, http.StatusServiceUnavailable, map[string]any{"status": "unavailable"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	writeJSON(w, r, http.StatusOK, map[string]any{"status": "ok"})
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if err := s.Store.rhiza.CheckQuorum(r.Context()); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready"})
+		writeJSON(w, r, http.StatusServiceUnavailable, map[string]any{"status": "not_ready"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
+	writeJSON(w, r, http.StatusOK, map[string]any{"status": "ready"})
 }
 
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+func writeJSON(w http.ResponseWriter, r *http.Request, status int, payload any) {
+	writeJSONNegotiated(w, r, status, payload)
 }
 
 func writeErr(w http.ResponseWriter, err error) {
@@ -360,6 +385,54 @@ func (s *Server) dispatchAlertsAsync(roomID string, evt ChatEvent) {
 	s.Alerts.DispatchChatAlert(ctx, room, evt, targets)
 }
 
+func (s *Server) resolveMemberRoom(ctx context.Context, workspaceID, roomID, subject, displayName string) (Room, Participant, uint64, uint64, error) {
+	caching := s.cacheEnabled.Load()
+	roomVer := s.Store.RoomVersion(roomID)
+	watchEp := s.watchEpoch.Load()
+	if caching {
+		if rm, part, ok := s.metaCache.getMember(workspaceID, roomID, subject, roomVer, watchEp); ok {
+			return rm, part, roomVer, watchEp, nil
+		}
+	}
+	rm, part, err := s.Store.EnsureMemberParticipantWithRoom(ctx, workspaceID, roomID, subject, displayName)
+	if err != nil {
+		return Room{}, Participant{}, 0, 0, err
+	}
+	// Only cache if neither local roomVer nor watchEp changed during the DB query,
+	// preventing stale pre-mutation state from being stamped under a newer version.
+	if caching && s.cacheEnabled.Load() && s.Store.RoomVersion(roomID) == roomVer && s.watchEpoch.Load() == watchEp {
+		s.metaCache.putMember(workspaceID, roomID, subject, rm, part, roomVer, watchEp)
+	}
+	return rm, part, roomVer, watchEp, nil
+}
+
+func (s *Server) resolveGuestRoom(ctx context.Context, roomID, guestTok string) (Room, Participant, uint64, uint64, error) {
+	if !ValidID(roomID) || strings.TrimSpace(guestTok) == "" {
+		return Room{}, Participant{}, 0, 0, ErrForbidden
+	}
+	tokHash := HashToken(guestTok)
+	caching := s.cacheEnabled.Load()
+	roomVer := s.Store.RoomVersion(roomID)
+	watchEp := s.watchEpoch.Load()
+	if caching {
+		if rm, part, ok := s.metaCache.getGuest(roomID, tokHash, roomVer, watchEp); ok {
+			return rm, part, roomVer, watchEp, nil
+		}
+	}
+	part, err := s.Store.AuthenticateGuest(ctx, roomID, guestTok)
+	if err != nil {
+		return Room{}, Participant{}, 0, 0, err
+	}
+	rm, err := s.Store.GetRoomByID(ctx, roomID)
+	if err != nil {
+		return Room{}, Participant{}, 0, 0, err
+	}
+	if caching && s.cacheEnabled.Load() && s.Store.RoomVersion(roomID) == roomVer && s.watchEpoch.Load() == watchEp {
+		s.metaCache.putGuest(roomID, tokHash, rm, part, roomVer, watchEp)
+	}
+	return rm, part, roomVer, watchEp, nil
+}
+
 // ServeWorkspace handles /api/v1/workspaces/{workspace_id}/chats... requests.
 func (s *Server) ServeWorkspace(w http.ResponseWriter, r *http.Request) {
 	s.serveWorkspace(w, r)
@@ -401,7 +474,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, err)
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"rooms": rooms})
+			writeJSON(w, r, http.StatusOK, map[string]any{"rooms": rooms})
 		case http.MethodPost:
 			var req struct {
 				Title      string   `json:"title"`
@@ -422,7 +495,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 				targetRef := strings.TrimSpace(req.MemberRefs[0])
 				if targetRef != "" && targetRef != actor.Subject {
 					if existing, found, fErr := s.Store.FindDirectPrivateRoom(r.Context(), workspaceID, actor.Subject, targetRef); fErr == nil && found {
-						writeJSON(w, http.StatusOK, map[string]any{
+						writeJSON(w, r, http.StatusOK, map[string]any{
 							"room":     existing,
 							"existing": true,
 						})
@@ -446,7 +519,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 					resp["invite_url"] = s.inviteURLPrefix + rawTok
 				}
 			}
-			writeJSON(w, http.StatusCreated, resp)
+			writeJSON(w, r, http.StatusCreated, resp)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -454,19 +527,18 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sub := strings.TrimPrefix(tail, "chats/")
-	parts := strings.Split(sub, "/")
-	if len(parts) < 1 || !ValidID(parts[0]) {
+	roomID, action, hasAction := strings.Cut(sub, "/")
+	if !ValidID(roomID) {
 		http.NotFound(w, r)
 		return
 	}
-	roomID := parts[0]
 
-	part, err := s.Store.EnsureMemberParticipant(r.Context(), workspaceID, roomID, actor.Subject, actor.DisplayName)
+	room, part, roomVer, watchEp, err := s.resolveMemberRoom(r.Context(), workspaceID, roomID, actor.Subject, actor.DisplayName)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	if len(parts) == 1 {
+	if !hasAction {
 		if r.Method != http.MethodDelete {
 			http.NotFound(w, r)
 			return
@@ -481,18 +553,19 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.publishRevoke(r.Context(), roomID, revoked)
-		writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "room_id": roomID})
+		writeJSON(w, r, http.StatusOK, map[string]any{"deleted": true, "room_id": roomID})
 		return
 	}
-	action := strings.Join(parts[1:], "/")
 
 	switch {
 	case r.Method == http.MethodGet && action == "events":
-		s.handleListEvents(w, r, roomID, part.ParticipantID, false)
+		s.handleListEvents(w, r, room, part.ParticipantID, false, roomVer, watchEp)
 	case r.Method == http.MethodGet && action == "stream":
 		s.handleSSEStream(w, r, roomID, part, false)
 	case r.Method == http.MethodPost && action == "messages":
 		s.handlePostMessage(w, r, roomID, part.ParticipantID, part.Role, false)
+	case r.Method == http.MethodGet && strings.HasPrefix(action, "messages/"):
+		s.handleGetMessage(w, r, room, strings.TrimPrefix(action, "messages/"), part.ParticipantID, false)
 	case r.Method == http.MethodPost && action == "attachments":
 		s.handleUploadAttachment(w, r, workspaceID, roomID, part.ParticipantID, actor.Subject)
 	case r.Method == http.MethodGet && strings.HasPrefix(action, "attachments/"):
@@ -503,7 +576,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		writeJSON(w, r, http.StatusOK, map[string]any{"items": items})
 	case r.Method == http.MethodPost && action == "extracted":
 		var req struct {
 			Kind       ExtractedKind `json:"kind"`
@@ -527,14 +600,14 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"item": item})
+		writeJSON(w, r, http.StatusCreated, map[string]any{"item": item})
 	case r.Method == http.MethodPost && action == "extract":
 		items, err := s.Store.ExtractItemsFromRoom(r.Context(), roomID, part.PartyID)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
+		writeJSON(w, r, http.StatusOK, map[string]any{"items": items, "count": len(items)})
 	case r.Method == http.MethodPost && action == "members":
 		var req struct {
 			PrincipalRef string `json:"principal_ref"`
@@ -549,14 +622,14 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"participant": added})
+		writeJSON(w, r, http.StatusCreated, map[string]any{"participant": added})
 	case r.Method == http.MethodGet && action == "invites":
 		invites, err := s.Store.ListInvites(r.Context(), workspaceID, roomID)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"invites": invites})
+		writeJSON(w, r, http.StatusOK, map[string]any{"invites": invites})
 	case r.Method == http.MethodPost && action == "invites":
 		if part.Role != RoleOwner {
 			http.Error(w, "only room owners may create invites", http.StatusForbidden)
@@ -588,7 +661,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 		if s.inviteURLPrefix != "" {
 			resp["invite_url"] = s.inviteURLPrefix + rawTok
 		}
-		writeJSON(w, http.StatusCreated, resp)
+		writeJSON(w, r, http.StatusCreated, resp)
 	case r.Method == http.MethodPost && action == "invites/revoke":
 		if part.Role != RoleOwner {
 			http.Error(w, "only room owners may revoke invites", http.StatusForbidden)
@@ -610,7 +683,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.publishRevoke(r.Context(), roomID, revoked)
-		writeJSON(w, http.StatusOK, map[string]any{"revoked_participants": revoked})
+		writeJSON(w, r, http.StatusOK, map[string]any{"revoked_participants": revoked})
 	case r.Method == http.MethodPost && action == "notifications":
 		s.handleUpdateNotificationPolicy(w, r, roomID, part.ParticipantID)
 	case r.Method == http.MethodPost && action == "read":
@@ -625,7 +698,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": pins})
+		writeJSON(w, r, http.StatusOK, map[string]any{"items": pins})
 	case r.Method == http.MethodGet && action == "search":
 		rm, err := s.Store.GetRoomByID(r.Context(), roomID)
 		if err != nil {
@@ -637,7 +710,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		writeJSON(w, r, http.StatusOK, map[string]any{
 			"room_title":            rm.Title,
 			"messages":              msgs,
 			"viewer_participant_id": part.ParticipantID,
@@ -648,10 +721,10 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"participants": profiles})
+		writeJSON(w, r, http.StatusOK, map[string]any{"participants": profiles})
 	case r.Method == http.MethodPost && action == "typing":
 		s.publishTyping(r.Context(), roomID, part.ParticipantID, part.DisplayName)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 	case r.Method == http.MethodPost && action == "seal":
 		if part.Role != RoleOwner {
 			http.Error(w, "only room owners may seal segments", http.StatusForbidden)
@@ -666,14 +739,14 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"segment": seg})
+		writeJSON(w, r, http.StatusCreated, map[string]any{"segment": seg})
 	case r.Method == http.MethodGet && action == "segments":
 		segs, err := s.Store.ListSealedSegments(r.Context(), roomID)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"segments": segs})
+		writeJSON(w, r, http.StatusOK, map[string]any{"segments": segs})
 	case r.Method == http.MethodPost && action == "archive":
 		if part.Role != RoleOwner {
 			http.Error(w, "only room owners may archive rooms", http.StatusForbidden)
@@ -688,7 +761,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 		if seg != nil {
 			resp["segment"] = seg
 		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSON(w, r, http.StatusOK, resp)
 	case r.Method == http.MethodPost && action == "unarchive":
 		if part.Role != RoleOwner {
 			http.Error(w, "only room owners may unarchive rooms", http.StatusForbidden)
@@ -699,7 +772,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"room": rm})
+		writeJSON(w, r, http.StatusOK, map[string]any{"room": rm})
 	case r.Method == http.MethodPost && action == "delete":
 		if part.Role != RoleOwner {
 			http.Error(w, "only room owners may delete rooms", http.StatusForbidden)
@@ -711,7 +784,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.publishRevoke(r.Context(), roomID, revoked)
-		writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "room_id": roomID})
+		writeJSON(w, r, http.StatusOK, map[string]any{"deleted": true, "room_id": roomID})
 	case r.Method == http.MethodPost && action == "agent":
 		s.handleInvokeAgent(w, r, workspaceID, roomID, actor)
 	default:
@@ -728,7 +801,7 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"room": room, "invite": inv})
+		writeJSON(w, r, http.StatusOK, map[string]any{"room": room, "invite": inv})
 		return
 	}
 	if allowInternal && r.Method == http.MethodPost && rest == "join" {
@@ -750,7 +823,7 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 			return
 		}
 		s.hub.broadcast(evt)
-		writeJSON(w, http.StatusCreated, map[string]any{"room": room, "participant": part, "guest_token": guestTok})
+		writeJSON(w, r, http.StatusCreated, map[string]any{"room": room, "participant": part, "guest_token": guestTok})
 		return
 	}
 	if allowInternal && r.Method == http.MethodPost && rest == "claim" {
@@ -770,25 +843,18 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 			return
 		}
 		s.publishRevoke(r.Context(), req.RoomID, []string{part.ParticipantID})
-		writeJSON(w, http.StatusOK, map[string]any{"participant": part, "claimed_token": claimedTok})
+		writeJSON(w, r, http.StatusOK, map[string]any{"participant": part, "claimed_token": claimedTok})
 		return
 	}
 
-	parts := strings.Split(rest, "/")
-	if len(parts) < 2 || !ValidID(parts[0]) {
+	roomID, action, hasAction := strings.Cut(rest, "/")
+	if !hasAction || !ValidID(roomID) {
 		http.NotFound(w, r)
 		return
 	}
-	roomID := parts[0]
-	action := strings.Join(parts[1:], "/")
 
 	guestTok := s.extractGuestToken(r)
-	part, err := s.Store.AuthenticateGuest(r.Context(), roomID, guestTok)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	room, err := s.Store.GetRoomByID(r.Context(), roomID)
+	room, part, roomVer, watchEp, err := s.resolveGuestRoom(r.Context(), roomID, guestTok)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -796,7 +862,7 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 
 	switch {
 	case r.Method == http.MethodGet && action == "events":
-		s.handleListEvents(w, r, roomID, part.ParticipantID, true)
+		s.handleListEvents(w, r, room, part.ParticipantID, true, roomVer, watchEp)
 	case r.Method == http.MethodGet && action == "stream":
 		s.handleSSEStream(w, r, roomID, part, true)
 	case r.Method == http.MethodPost && action == "messages":
@@ -805,6 +871,8 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 			return
 		}
 		s.handlePostMessage(w, r, roomID, part.ParticipantID, part.Role, true)
+	case r.Method == http.MethodGet && strings.HasPrefix(action, "messages/"):
+		s.handleGetMessage(w, r, room, strings.TrimPrefix(action, "messages/"), part.ParticipantID, true)
 	case r.Method == http.MethodPost && action == "attachments":
 		if !s.limiter.allow("att:"+roomID+":"+HashToken(guestTok), 10) {
 			http.Error(w, "guest attachment rate limit exceeded", http.StatusTooManyRequests)
@@ -819,7 +887,7 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		writeJSON(w, r, http.StatusOK, map[string]any{"items": items})
 	case r.Method == http.MethodPost && action == "notifications":
 		s.handleUpdateNotificationPolicy(w, r, roomID, part.ParticipantID)
 	case r.Method == http.MethodPost && action == "read":
@@ -834,14 +902,14 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": pins})
+		writeJSON(w, r, http.StatusOK, map[string]any{"items": pins})
 	case r.Method == http.MethodGet && action == "search":
 		msgs, err := s.Store.SearchMessages(r.Context(), roomID, part.ParticipantID, r.URL.Query().Get("q"), true)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		writeJSON(w, r, http.StatusOK, map[string]any{
 			"room_title":            room.Title,
 			"messages":              msgs,
 			"viewer_participant_id": part.ParticipantID,
@@ -852,10 +920,10 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"participants": profiles})
+		writeJSON(w, r, http.StatusOK, map[string]any{"participants": profiles})
 	case r.Method == http.MethodPost && action == "typing":
 		s.publishTyping(r.Context(), roomID, part.ParticipantID, part.DisplayName)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 	default:
 		http.NotFound(w, r)
 	}
@@ -946,32 +1014,156 @@ func (s *Server) handleInvokeAgent(w http.ResponseWriter, r *http.Request, works
 	}
 	s.hub.broadcast(evt)
 	go s.dispatchAlertsAsync(roomID, evt)
-	writeJSON(w, http.StatusOK, map[string]any{"event": evt, "result": res.Meta})
+	writeJSON(w, r, http.StatusOK, map[string]any{"event": evt, "result": res.Meta})
 }
 
-func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, roomID, viewerParticipantID string, sharedOnly bool) {
-	afterSeq, err := parseSeqParam(r, "after_seq")
+func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request, rm Room, messageID, viewerParticipantID string, sharedOnly bool) {
+	msg, err := s.Store.GetMessageWithArchive(r.Context(), rm, messageID, viewerParticipantID, sharedOnly, s.Blobs, s.SegCache)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	rm, err := s.Store.GetRoomByID(r.Context(), roomID)
+	writeJSON(w, r, http.StatusOK, map[string]any{"message": msg})
+}
+
+func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, rm Room, viewerParticipantID string, sharedOnly bool, roomVer, watchEp uint64) {
+	var (
+		afterSeq        int64
+		limit           = DefaultEventPageLimit
+		view            = "all"
+		format          = ""
+		maxBodyBytes    int
+		includeEvents   = true
+		includeMessages = true
+	)
+	if r.URL.RawQuery != "" {
+		q := r.URL.Query()
+		if rawAfter := strings.TrimSpace(q.Get("after_seq")); rawAfter != "" {
+			v, pErr := strconv.ParseInt(rawAfter, 10, 64)
+			if pErr != nil || v < 0 {
+				writeErr(w, fmt.Errorf("%w: invalid after_seq", ErrInvalidInput))
+				return
+			}
+			afterSeq = v
+		}
+		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+			v, pErr := strconv.Atoi(rawLimit)
+			if pErr != nil || v <= 0 {
+				writeErr(w, fmt.Errorf("%w: invalid limit", ErrInvalidInput))
+				return
+			}
+			if v < limit {
+				limit = v
+			}
+		}
+		if rawView := strings.ToLower(strings.TrimSpace(q.Get("view"))); rawView != "" && rawView != "all" {
+			switch rawView {
+			case "messages":
+				view = "messages"
+				includeEvents = false
+			case "events":
+				view = "events"
+				includeMessages = false
+			default:
+				writeErr(w, fmt.Errorf("%w: invalid view %q", ErrInvalidInput, rawView))
+				return
+			}
+		}
+		if rawFmt := strings.ToLower(strings.TrimSpace(q.Get("format"))); rawFmt != "" {
+			switch rawFmt {
+			case "compact":
+				format = "compact"
+				view = "messages"
+				includeEvents = false
+				includeMessages = true
+			case "full":
+				format = ""
+			default:
+				writeErr(w, fmt.Errorf("%w: invalid format %q", ErrInvalidInput, rawFmt))
+				return
+			}
+		}
+		if rawPreview := strings.TrimSpace(q.Get("max_body_bytes")); rawPreview != "" {
+			v, pErr := strconv.Atoi(rawPreview)
+			if pErr != nil || v < 0 {
+				writeErr(w, fmt.Errorf("%w: invalid max_body_bytes", ErrInvalidInput))
+				return
+			}
+			maxBodyBytes = v
+		}
+	}
+
+	useCache := s.cacheEnabled.Load() && isCacheableEventsQuery(maxBodyBytes)
+	cacheKey := eventsCacheKey{
+		roomID:       rm.ID,
+		lastSeq:      rm.LastSeq,
+		evictedSeq:   rm.EvictedThroughSeq,
+		roomVersion:  roomVer,
+		watchEpoch:   watchEp,
+		afterSeq:     afterSeq,
+		limit:        limit,
+		view:         view,
+		format:       format,
+		maxBodyBytes: maxBodyBytes,
+		sharedOnly:   sharedOnly,
+		viewerPartID: viewerParticipantID,
+	}
+	if useCache {
+		if entry, ok := s.respCache.get(cacheKey); ok {
+			entry.writeTo(w, r, s.respCache)
+			return
+		}
+		etag := cacheKey.etag()
+		if ifNoneMatchMatches(r, etag) {
+			hdr := w.Header()
+			hdr.Set("ETag", etag)
+			hdr.Set("Cache-Control", "private, no-cache")
+			addVaryHeader(hdr, "Accept-Encoding")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+
+	evts, msgs, maxSeq, err := s.Store.ListEventsAfterWithArchiveOptions(
+		r.Context(), rm, viewerParticipantID, afterSeq, sharedOnly, limit, s.Blobs, s.SegCache, includeEvents, includeMessages,
+	)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	evts, msgs, maxSeq, err := s.Store.ListEventsAfterWithArchive(r.Context(), rm, viewerParticipantID, afterSeq, sharedOnly, DefaultEventPageLimit, s.Blobs, s.SegCache)
+	if maxBodyBytes > 0 && len(msgs) > 0 {
+		applyBodyPreview(msgs, maxBodyBytes)
+	}
+
+	var raw []byte
+	if format == "compact" {
+		raw, err = marshalJSONFast(buildCompactPayload(rm, viewerParticipantID, maxSeq, msgs))
+	} else {
+		resp := map[string]any{
+			"room_title":            rm.Title,
+			"last_seq":              maxSeq,
+			"viewer_participant_id": viewerParticipantID,
+		}
+		if includeEvents {
+			resp["events"] = evts
+		}
+		if includeMessages {
+			resp["messages"] = msgs
+		}
+		raw, err = marshalJSONFast(resp)
+	}
 	if err != nil {
-		writeErr(w, err)
+		http.Error(w, "json encode failed", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"room_title":            rm.Title,
-		"events":                evts,
-		"messages":              msgs,
-		"last_seq":              maxSeq,
-		"viewer_participant_id": viewerParticipantID,
-	})
+	// Only populate cache and emit ETag if room state did not advance during the read.
+	storeCache := useCache && s.cacheEnabled.Load() && s.Store.RoomVersion(rm.ID) == roomVer && s.watchEpoch.Load() == watchEp
+	if !storeCache {
+		writeRawJSON(w, r, http.StatusOK, raw)
+		return
+	}
+	entry := s.respCache.put(cacheKey, raw, true)
+	entry.writeTo(w, r, s.respCache)
 }
 
 func (s *Server) handleUpdateNotificationPolicy(w http.ResponseWriter, r *http.Request, roomID, participantID string) {
@@ -986,7 +1178,7 @@ func (s *Server) handleUpdateNotificationPolicy(w http.ResponseWriter, r *http.R
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"room_id": roomID, "participant_id": participantID, "notification_policy": req.NotificationPolicy})
+	writeJSON(w, r, http.StatusOK, map[string]any{"room_id": roomID, "participant_id": participantID, "notification_policy": req.NotificationPolicy})
 }
 
 func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request, roomID, participantID string) {
@@ -1001,7 +1193,7 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request, roomID, 
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"room_id": roomID, "last_read_seq": req.Seq})
+	writeJSON(w, r, http.StatusOK, map[string]any{"room_id": roomID, "last_read_seq": req.Seq})
 }
 
 func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request, roomID, participantID string, sharedOnly bool) {
@@ -1019,7 +1211,7 @@ func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request, ro
 		return
 	}
 	s.hub.broadcast(evt)
-	writeJSON(w, http.StatusOK, map[string]any{"added": added, "event": evt})
+	writeJSON(w, r, http.StatusOK, map[string]any{"added": added, "event": evt})
 }
 
 func (s *Server) handleSetPinned(w http.ResponseWriter, r *http.Request, roomID, participantID string, sharedOnly bool) {
@@ -1037,7 +1229,7 @@ func (s *Server) handleSetPinned(w http.ResponseWriter, r *http.Request, roomID,
 		return
 	}
 	s.hub.broadcast(evt)
-	writeJSON(w, http.StatusOK, map[string]any{"pinned": req.Pinned, "event": evt})
+	writeJSON(w, r, http.StatusOK, map[string]any{"pinned": req.Pinned, "event": evt})
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request, roomID, participantID string, role ParticipantRole, sharedOnly bool) {
@@ -1067,7 +1259,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request, roomI
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "hidden": true, "message_id": req.MessageID})
+		writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "hidden": true, "message_id": req.MessageID})
 		return
 	default:
 		err = fmt.Errorf("%w: unsupported message op %q", ErrInvalidInput, req.Op)
@@ -1078,7 +1270,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request, roomI
 	}
 	s.hub.broadcast(evt)
 	go s.dispatchAlertsAsync(roomID, evt)
-	writeJSON(w, http.StatusOK, map[string]any{"event": evt})
+	writeJSON(w, r, http.StatusOK, map[string]any{"event": evt})
 }
 
 func verifySniffedMIME(declared string, data []byte) (string, error) {
@@ -1161,7 +1353,7 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request, 
 	}
 	s.hub.broadcast(evt)
 	go s.dispatchAlertsAsync(roomID, evt)
-	writeJSON(w, http.StatusCreated, map[string]any{"event": evt})
+	writeJSON(w, r, http.StatusCreated, map[string]any{"event": evt})
 }
 
 func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request, workspaceID, roomID, assetID string, sharedOnly bool) {
@@ -1217,6 +1409,9 @@ func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, roomID 
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
+	sw := newSSEStreamWriter(w, r, flusher)
+	defer sw.Close()
+
 	sub := s.hub.subscribe(roomID, part.ParticipantID)
 	defer s.hub.unsubscribe(roomID, sub)
 
@@ -1259,15 +1454,17 @@ func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, roomID 
 			IsSelf:          evt.ParticipantID != "" && evt.ParticipantID == part.ParticipantID,
 			ShouldNotify:    live && ShouldNotifyEvent(part.NotificationPolicy, evt, part.ParticipantID, part.DisplayName),
 		}
-		data, err := json.Marshal(payload)
+		data, err := marshalJSONFast(payload)
 		if err != nil {
 			return true
 		}
-		if _, err := fmt.Fprintf(w, "event: chat_event\nid: %d\ndata: %s\n\n", evt.Seq, data); err != nil {
+		if _, err := fmt.Fprintf(sw, "event: chat_event\nid: %d\ndata: %s\n\n", evt.Seq, data); err != nil {
 			return false
 		}
 		lastSeq = evt.Seq
-		flusher.Flush()
+		if err := sw.Flush(); err != nil {
+			return false
+		}
 		return true
 	}
 
@@ -1278,7 +1475,9 @@ func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, roomID 
 			}
 		}
 	}
-	flusher.Flush()
+	if err := sw.Flush(); err != nil {
+		return
+	}
 
 	ticker := time.NewTicker(25 * time.Second)
 	defer ticker.Stop()
@@ -1325,10 +1524,12 @@ func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, roomID 
 			if json.Unmarshal(raw, &tp) == nil && tp.ParticipantID == part.ParticipantID {
 				continue
 			}
-			if _, err := fmt.Fprintf(w, "event: typing\ndata: %s\n\n", string(raw)); err != nil {
+			if _, err := fmt.Fprintf(sw, "event: typing\ndata: %s\n\n", string(raw)); err != nil {
 				return
 			}
-			flusher.Flush()
+			if err := sw.Flush(); err != nil {
+				return
+			}
 		case raw, ok := <-ephRevokeCh:
 			if !ok {
 				ephRevokeCh = nil
@@ -1345,10 +1546,12 @@ func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, roomID 
 				}
 			}
 		case typingJSON := <-sub.typingCh:
-			if _, err := fmt.Fprintf(w, "event: typing\ndata: %s\n\n", typingJSON); err != nil {
+			if _, err := fmt.Fprintf(sw, "event: typing\ndata: %s\n\n", typingJSON); err != nil {
 				return
 			}
-			flusher.Flush()
+			if err := sw.Flush(); err != nil {
+				return
+			}
 		case <-ticker.C:
 			if !drainEvents(true) {
 				return

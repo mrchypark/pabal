@@ -3,6 +3,7 @@ package pabal
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -118,6 +119,14 @@ type peerCacheHint struct {
 	ExpiresAt int64  `json:"expires_at"`
 }
 
+type decodedSegEntry struct {
+	segmentID string
+	events    []ChatEvent
+	sizeBytes int64
+	expiresAt time.Time
+	elem      *list.Element
+}
+
 // SegmentCache provides pod-local stream-through caching of sealed NDJSON
 // segments using daramjwee (MemStore + SIEVE) and cross-pod cache reuse via
 // Rhiza EphemeralPublish / EphemeralSubscribe.
@@ -131,6 +140,12 @@ type SegmentCache struct {
 	peers     map[string]map[string]time.Time // segment_id -> peerURL -> expiresAt
 	stopSub   func()
 	closeOnce sync.Once
+
+	decMu        sync.RWMutex
+	decoded      map[string]*decodedSegEntry
+	decodedOrder *list.List
+	decodedBytes int64
+	decodedMax   int64
 }
 
 // NewSegmentCache creates a daramjwee-backed SegmentCache wired to Rhiza's
@@ -152,12 +167,19 @@ func NewSegmentCache(store *RhizaStore, cfg ArchiveConfig) (*SegmentCache, error
 	if err != nil {
 		return nil, fmt.Errorf("init daramjwee segment cache: %w", err)
 	}
+	decMax := cfg.CacheMaxBytes / 2
+	if decMax < 8<<20 {
+		decMax = 8 << 20
+	}
 	c := &SegmentCache{
-		cfg:        cfg,
-		cache:      dj,
-		rhiza:      store,
-		httpClient: &http.Client{Timeout: 3 * time.Second},
-		peers:      make(map[string]map[string]time.Time),
+		cfg:          cfg,
+		cache:        dj,
+		rhiza:        store,
+		httpClient:   &http.Client{Timeout: 3 * time.Second},
+		peers:        make(map[string]map[string]time.Time),
+		decoded:      make(map[string]*decodedSegEntry),
+		decodedOrder: list.New(),
+		decodedMax:   decMax,
 	}
 	if store != nil {
 		if ch, stop, sErr := store.EphemeralSubscribe(cacheDirEphemeralTopic); sErr == nil {
@@ -294,7 +316,7 @@ func (c *SegmentCache) ServeInternalCache(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer resp.Close()
-	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Content-Type", "application/x-ndjson+zstd")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, resp)
@@ -363,12 +385,91 @@ func (f *segmentOriginFetcher) fetchFromPeer(ctx context.Context, peerURL string
 	return resp.Body, true
 }
 
+func (c *SegmentCache) getDecoded(segmentID string) ([]ChatEvent, bool) {
+	if c == nil || segmentID == "" {
+		return nil, false
+	}
+	c.decMu.RLock()
+	entry, ok := c.decoded[segmentID]
+	c.decMu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if time.Now().After(entry.expiresAt) {
+		c.decMu.Lock()
+		if e, still := c.decoded[segmentID]; still && time.Now().After(e.expiresAt) {
+			delete(c.decoded, segmentID)
+			if e.elem != nil {
+				c.decodedOrder.Remove(e.elem)
+				e.elem = nil
+			}
+			c.decodedBytes -= e.sizeBytes
+		}
+		c.decMu.Unlock()
+		return nil, false
+	}
+	return entry.events, true
+}
+
+func estimateEventsBytes(evts []ChatEvent) int64 {
+	var total int64 = 128
+	for i := range evts {
+		total += int64(len(evts[i].PayloadJSON) + len(evts[i].EventID) + len(evts[i].MessageID) + 128)
+	}
+	return total
+}
+
+func (c *SegmentCache) putDecoded(segmentID string, evts []ChatEvent) {
+	if c == nil || segmentID == "" || c.decodedMax <= 0 {
+		return
+	}
+	sz := estimateEventsBytes(evts)
+	if sz > c.decodedMax {
+		return
+	}
+	exp := time.Now().Add(c.cfg.CacheTTL)
+	c.decMu.Lock()
+	defer c.decMu.Unlock()
+	if old, exists := c.decoded[segmentID]; exists {
+		c.decodedBytes -= old.sizeBytes
+		if old.elem != nil {
+			c.decodedOrder.Remove(old.elem)
+			old.elem = nil
+		}
+	}
+	entry := &decodedSegEntry{
+		segmentID: segmentID,
+		events:    evts,
+		sizeBytes: sz,
+		expiresAt: exp,
+	}
+	entry.elem = c.decodedOrder.PushBack(entry)
+	c.decoded[segmentID] = entry
+	c.decodedBytes += sz
+	for c.decodedBytes > c.decodedMax && c.decodedOrder.Len() > 0 {
+		front := c.decodedOrder.Front()
+		ev := front.Value.(*decodedSegEntry)
+		if ev.segmentID == segmentID && c.decodedOrder.Len() == 1 {
+			break
+		}
+		c.decodedOrder.Remove(front)
+		ev.elem = nil
+		if cur, ok := c.decoded[ev.segmentID]; ok && cur == ev {
+			delete(c.decoded, ev.segmentID)
+			c.decodedBytes -= ev.sizeBytes
+		}
+	}
+}
+
 // FetchSegmentEvents reads a sealed NDJSON segment through daramjwee (Tier-0 hit,
 // sibling pod cache via Rhiza Ephemeral directory, or cold BlobStore passthrough)
 // and advertises the warmed segment to sibling pods.
 func (c *SegmentCache) FetchSegmentEvents(ctx context.Context, workspaceID string, seg SealedSegment, blobs BlobStore) ([]ChatEvent, error) {
 	if c == nil || c.cache == nil {
 		return fetchSegmentEventsDirect(ctx, workspaceID, seg, blobs)
+	}
+	if evts, ok := c.getDecoded(seg.SegmentID); ok {
+		return evts, nil
 	}
 	fetcher := &segmentOriginFetcher{
 		cache:       c,
@@ -388,8 +489,13 @@ func (c *SegmentCache) FetchSegmentEvents(ctx context.Context, workspaceID strin
 	if closeErr != nil && !errors.Is(closeErr, daramjwee.ErrTopWriteInvalidated) {
 		return nil, closeErr
 	}
+	evts, parseErr := parseNDJSONEvents(rawBytes)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	c.putDecoded(seg.SegmentID, evts)
 	c.advertiseCached(ctx, seg.SegmentID)
-	return parseNDJSONEvents(rawBytes), nil
+	return evts, nil
 }
 
 func fetchSegmentEventsDirect(ctx context.Context, workspaceID string, seg SealedSegment, blobs BlobStore) ([]ChatEvent, error) {
@@ -412,11 +518,25 @@ func fetchSegmentEventsDirect(ctx context.Context, workspaceID string, seg Seale
 	if err != nil {
 		return nil, err
 	}
-	return parseNDJSONEvents(rawBytes), nil
+	return parseNDJSONEvents(rawBytes)
 }
 
-func parseNDJSONEvents(data []byte) []ChatEvent {
-	var out []ChatEvent
+func parseNDJSONEvents(data []byte) ([]ChatEvent, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if isZstd(data) {
+		dec, err := decompressZstd(data)
+		if err != nil {
+			return nil, fmt.Errorf("decompress zstd segment: %w", err)
+		}
+		data = dec
+	}
+	estLines := bytes.Count(data, []byte{'\n'})
+	if estLines < 16 {
+		estLines = 16
+	}
+	out := make([]ChatEvent, 0, estLines)
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
 	for scanner.Scan() {
@@ -425,11 +545,11 @@ func parseNDJSONEvents(data []byte) []ChatEvent {
 			continue
 		}
 		var ev ChatEvent
-		if json.Unmarshal(line, &ev) == nil && ev.RoomID != "" && ev.Seq > 0 {
+		if unmarshalJSONFast(line, &ev) == nil && ev.RoomID != "" && ev.Seq > 0 {
 			out = append(out, ev)
 		}
 	}
-	return out
+	return out, scanner.Err()
 }
 
 func projectSegmentEventsToMessages(evts []ChatEvent, softDeletes map[string]string, hidden map[string]bool, sharedOnly bool) []MessageView {
@@ -443,7 +563,7 @@ func projectSegmentEventsToMessages(evts []ChatEvent, softDeletes map[string]str
 		switch ev.Kind {
 		case KindPost:
 			var p TextPayload
-			_ = json.Unmarshal([]byte(ev.PayloadJSON), &p)
+			_ = unmarshalJSONFast([]byte(ev.PayloadJSON), &p)
 			mv := &MessageView{
 				RoomID:          ev.RoomID,
 				MessageID:       ev.MessageID,
@@ -459,7 +579,7 @@ func projectSegmentEventsToMessages(evts []ChatEvent, softDeletes map[string]str
 			order = append(order, ev.MessageID)
 		case KindAttach:
 			var p AttachPayload
-			_ = json.Unmarshal([]byte(ev.PayloadJSON), &p)
+			_ = unmarshalJSONFast([]byte(ev.PayloadJSON), &p)
 			mv := &MessageView{
 				RoomID:            ev.RoomID,
 				MessageID:         ev.MessageID,
@@ -480,7 +600,7 @@ func projectSegmentEventsToMessages(evts []ChatEvent, softDeletes map[string]str
 		case KindEdit:
 			if mv, ok := byID[ev.MessageID]; ok && mv.DeletedAt == "" {
 				var p TextPayload
-				_ = json.Unmarshal([]byte(ev.PayloadJSON), &p)
+				_ = unmarshalJSONFast([]byte(ev.PayloadJSON), &p)
 				mv.Body = p.Body
 				mv.EditedAt = ev.CreatedAt
 				mv.LastSeq = ev.Seq
