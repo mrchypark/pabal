@@ -5,9 +5,6 @@
 # Fast CI prebuilt packaging (no QEMU, native cross-compile):
 #   docker build --target prebuilt --build-arg PREBUILT_DIR=dist/s3 -t pabal:s3 .
 
-FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/alpine:3.21 AS certs
-RUN apk add --no-cache ca-certificates && mkdir -p /data && chown 65532:65532 /data
-
 FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS build
 ARG TARGETOS=linux
 ARG TARGETARCH
@@ -29,13 +26,13 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags "$GO_BUILD_TAGS" -trimpath -buildvcs=false -ldflags='-s -w' -o /out/pabal ./cmd/pabal; \
     else \
       GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -buildvcs=false -ldflags='-s -w' -o /out/pabal ./cmd/pabal; \
-    fi
+    fi && \
+    mkdir -p /data
 
-FROM scratch AS prebuilt
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS prebuilt
 ARG TARGETARCH
 ARG PREBUILT_DIR=dist/base
-COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=certs --chown=65532:65532 /data/ /data/
+COPY --chown=65532:65532 dist/data/ /data/
 COPY ${PREBUILT_DIR}/${TARGETARCH}/pabal /usr/local/bin/pabal
 WORKDIR /data
 ENV PABAL_DATA_DIR=/data \
@@ -45,9 +42,8 @@ EXPOSE 8082
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/pabal"]
 
-FROM scratch AS runtime
-COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=certs --chown=65532:65532 /data/ /data/
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS runtime
+COPY --from=build --chown=65532:65532 /data/ /data/
 COPY --from=build /out/pabal /usr/local/bin/pabal
 WORKDIR /data
 ENV PABAL_DATA_DIR=/data \
