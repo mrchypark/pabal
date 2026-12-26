@@ -32,13 +32,24 @@ func main() {
 	}()
 
 	archiveCfg := pabal.ArchiveConfigFromEnv()
-	blobs := pabal.NewMemBlobStore()
+	blobs, err := pabal.OpenBlobStoreFromEnv()
+	if err != nil {
+		log.Fatalf("init blob store: %v", err)
+	}
+	agent, err := pabal.OpenAgentInvokerFromEnv()
+	if err != nil {
+		log.Fatalf("init agent invoker: %v", err)
+	}
 
 	srv, err := pabal.NewServer(pabal.ServerConfig{
-		Rhiza:      store,
-		Blobs:      blobs,
-		Authorizer: pabal.TrustedHeaderAuthorizer{},
-		Archive:    archiveCfg,
+		Rhiza:            store,
+		Blobs:            blobs,
+		Authorizer:       pabal.TrustedHeaderAuthorizer{},
+		Agent:            agent,
+		Archive:          archiveCfg,
+		InviteURLPrefix:  strings.TrimSpace(os.Getenv("PABAL_INVITE_URL_PREFIX")),
+		GuestCookieName:  strings.TrimSpace(os.Getenv("PABAL_GUEST_COOKIE_NAME")),
+		GuestTokenHeader: strings.TrimSpace(os.Getenv("PABAL_GUEST_TOKEN_HEADER")),
 	})
 	if err != nil {
 		log.Fatalf("init pabal server: %v", err)
