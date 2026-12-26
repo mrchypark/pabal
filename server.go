@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	GuestCookieName     = "pabal_chat_guest"
-	GuestTokenHeader    = "X-Pabal-Guest-Token"
+	GuestCookieName  = "pabal_chat_guest"
+	GuestTokenHeader = "X-Pabal-Guest-Token"
+	SeqHeader        = "X-Pabal-Seq"
+	MinSeqHeader     = "X-Pabal-Min-Seq"
 )
 
 type roomSubscriber struct {
@@ -201,8 +203,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 	archiveCfg := cfg.Archive
-	if archiveCfg.CacheMaxBytes <= 0 && archiveCfg.CacheTTL <= 0 {
-		archiveCfg = DefaultArchiveConfig()
+	if archiveCfg.CacheMaxBytes <= 0 {
+		archiveCfg.CacheMaxBytes = DefaultCacheMaxBytes
+	}
+	if archiveCfg.CacheTTL <= 0 {
+		archiveCfg.CacheTTL = DefaultCacheTTL
 	}
 	segCache, err := NewSegmentCache(cfg.Rhiza, archiveCfg)
 	if err != nil {
@@ -1013,18 +1018,46 @@ func (s *Server) handleInvokeAgent(w http.ResponseWriter, r *http.Request, works
 	writeJSON(w, r, http.StatusOK, map[string]any{"event": evt, "result": res.Meta})
 }
 
+func parseMinSeq(r *http.Request) (int64, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("min_seq"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.Header.Get(MinSeqHeader))
+	}
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("%w: invalid min_seq", ErrInvalidInput)
+	}
+	return v, nil
+}
+
 func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request, rm Room, messageID, viewerParticipantID string, sharedOnly bool) {
+	if minSeq, err := parseMinSeq(r); err != nil {
+		writeErr(w, err)
+		return
+	} else if minSeq > 0 && rm.LastSeq < minSeq {
+		fresh, fErr := s.Store.GetRoomByID(r.Context(), rm.ID)
+		if fErr != nil {
+			writeErr(w, fErr)
+			return
+		}
+		rm = fresh
+	}
 	msg, err := s.Store.GetMessageWithArchive(r.Context(), rm, messageID, viewerParticipantID, sharedOnly, s.Blobs, s.SegCache)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
+	w.Header().Set(SeqHeader, strconv.FormatInt(rm.LastSeq, 10))
 	writeJSON(w, r, http.StatusOK, map[string]any{"message": msg})
 }
 
 func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, rm Room, viewerParticipantID string, sharedOnly bool, roomVer, watchEp uint64) {
 	var (
 		afterSeq        int64
+		minSeq          int64
 		limit           = DefaultEventPageLimit
 		view            = "all"
 		format          = ""
@@ -1032,7 +1065,7 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, rm Roo
 		includeEvents   = true
 		includeMessages = true
 	)
-	if r.URL.RawQuery != "" {
+	if r.URL.RawQuery != "" || r.Header.Get(MinSeqHeader) != "" {
 		q := r.URL.Query()
 		if rawAfter := strings.TrimSpace(q.Get("after_seq")); rawAfter != "" {
 			v, pErr := strconv.ParseInt(rawAfter, 10, 64)
@@ -1041,6 +1074,21 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, rm Roo
 				return
 			}
 			afterSeq = v
+		}
+		if rawMin := strings.TrimSpace(q.Get("min_seq")); rawMin != "" {
+			v, pErr := strconv.ParseInt(rawMin, 10, 64)
+			if pErr != nil || v < 0 {
+				writeErr(w, fmt.Errorf("%w: invalid min_seq", ErrInvalidInput))
+				return
+			}
+			minSeq = v
+		} else if hdrMin := strings.TrimSpace(r.Header.Get(MinSeqHeader)); hdrMin != "" {
+			v, pErr := strconv.ParseInt(hdrMin, 10, 64)
+			if pErr != nil || v < 0 {
+				writeErr(w, fmt.Errorf("%w: invalid min_seq", ErrInvalidInput))
+				return
+			}
+			minSeq = v
 		}
 		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
 			v, pErr := strconv.Atoi(rawLimit)
@@ -1089,7 +1137,18 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, rm Roo
 		}
 	}
 
-	useCache := s.cacheEnabled.Load() && isCacheableEventsQuery(maxBodyBytes)
+	bypassCache := false
+	if minSeq > 0 && rm.LastSeq < minSeq {
+		fresh, fErr := s.Store.GetRoomByID(r.Context(), rm.ID)
+		if fErr != nil {
+			writeErr(w, fErr)
+			return
+		}
+		rm = fresh
+		bypassCache = true
+	}
+
+	useCache := !bypassCache && s.cacheEnabled.Load() && isCacheableEventsQuery(maxBodyBytes)
 	cacheKey := eventsCacheKey{
 		roomID:       rm.ID,
 		lastSeq:      rm.LastSeq,
@@ -1106,12 +1165,14 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, rm Roo
 	}
 	if useCache {
 		if entry, ok := s.respCache.get(cacheKey); ok {
+			w.Header().Set(SeqHeader, strconv.FormatInt(rm.LastSeq, 10))
 			entry.writeTo(w, r, s.respCache)
 			return
 		}
 		etag := cacheKey.etag()
 		if ifNoneMatchMatches(r, etag) {
 			hdr := w.Header()
+			hdr.Set(SeqHeader, strconv.FormatInt(rm.LastSeq, 10))
 			hdr.Set("ETag", etag)
 			hdr.Set("Cache-Control", "private, no-cache")
 			addVaryHeader(hdr, "Accept-Encoding")
@@ -1152,6 +1213,11 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, rm Roo
 		http.Error(w, "json encode failed", http.StatusInternalServerError)
 		return
 	}
+	seqHdr := rm.LastSeq
+	if maxSeq > seqHdr {
+		seqHdr = maxSeq
+	}
+	w.Header().Set(SeqHeader, strconv.FormatInt(seqHdr, 10))
 	// Only populate cache and emit ETag if room state did not advance during the read.
 	storeCache := useCache && s.cacheEnabled.Load() && s.Store.RoomVersion(rm.ID) == roomVer && s.watchEpoch.Load() == watchEp
 	if !storeCache {

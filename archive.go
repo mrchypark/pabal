@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -157,15 +156,12 @@ func (s *Store) SealRoomSegmentUpTo(ctx context.Context, workspaceID, roomID str
 		return SealedSegment{}, fmt.Errorf("%w: no unsealed events", ErrNotFound)
 	}
 
-	buf := getBuf()
-	defer putBuf(buf)
-	var seqStart, seqEnd int64
-	count := 0
+	evts := make([]ChatEvent, 0, len(evResp.Rows))
 	for _, row := range evResp.Rows {
 		if len(row) < 10 {
 			continue
 		}
-		ev := ChatEvent{
+		evts = append(evts, ChatEvent{
 			EventID:         asString(row[0]),
 			RoomID:          asString(row[1]),
 			Seq:             asInt64(row[2]),
@@ -176,33 +172,29 @@ func (s *Store) SealRoomSegmentUpTo(ctx context.Context, workspaceID, roomID str
 			ParentMessageID: asString(row[7]),
 			PayloadJSON:     asString(row[8]),
 			CreatedAt:       asString(row[9]),
-		}
-		line, err := marshalJSONFast(ev)
-		if err != nil {
-			return SealedSegment{}, err
-		}
-		buf.Write(line)
-		buf.WriteByte('\n')
-		if count == 0 {
-			seqStart = ev.Seq
-		}
-		seqEnd = ev.Seq
-		count++
+		})
 	}
-	if count == 0 {
+	if len(evts) == 0 {
 		return SealedSegment{}, fmt.Errorf("%w: no unsealed events", ErrNotFound)
 	}
+	seqStart := evts[0].Seq
+	seqEnd := evts[len(evts)-1].Seq
+	count := len(evts)
 
-	compressed := compressZstdArchive(buf.Bytes())
-	filename := fmt.Sprintf("%s-%d-%d.ndjson.zst", roomID, seqStart, seqEnd)
-	asset, _, err := blobs.Create(ctx, workspaceID, filename, "application/x-ndjson+zstd", actor, compressed, map[string]string{
+	encoded, bloomB64, err := encodeIndexedSegment(evts, defaultSegmentBlockEvents)
+	if err != nil {
+		return SealedSegment{}, err
+	}
+	filename := fmt.Sprintf("%s-%d-%d.pseg", roomID, seqStart, seqEnd)
+	asset, _, err := blobs.Create(ctx, workspaceID, filename, "application/x-pabal-segment", actor, encoded, map[string]string{
 		"chat_room_id": roomID,
 		"seq_start":    strconv.FormatInt(seqStart, 10),
 		"seq_end":      strconv.FormatInt(seqEnd, 10),
+		"format":       "pseg-v1",
 		"encoding":     "zstd",
 	})
 	if err != nil {
-		return SealedSegment{}, fmt.Errorf("create cold ndjson asset: %w", err)
+		return SealedSegment{}, fmt.Errorf("create cold segment asset: %w", err)
 	}
 
 	segID, err := newRandomID("cseg")
@@ -212,8 +204,8 @@ func (s *Store) SealRoomSegmentUpTo(ctx context.Context, workspaceID, roomID str
 	now := s.nowRFC3339()
 	stmts := []rhiza.SQLStatement{
 		{
-			SQL:                  `INSERT INTO pabal_chat_segments (room_id, segment_id, seq_start, seq_end, sealed_asset_id, event_count, created_at) SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM pabal_chat_segments WHERE room_id = ? AND seq_end >= ?)`,
-			Args:                 []any{roomID, segID, seqStart, seqEnd, asset.ID, count, now, roomID, seqEnd},
+			SQL:                  `INSERT INTO pabal_chat_segments (room_id, segment_id, seq_start, seq_end, sealed_asset_id, event_count, bloom_b64, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM pabal_chat_segments WHERE room_id = ? AND seq_end >= ?)`,
+			Args:                 []any{roomID, segID, seqStart, seqEnd, asset.ID, count, bloomB64, now, roomID, seqEnd},
 			ExpectedRowsAffected: int64Ptr(1),
 		},
 	}
@@ -255,13 +247,14 @@ func (s *Store) SealRoomSegmentUpTo(ctx context.Context, workspaceID, roomID str
 		SeqEnd:        seqEnd,
 		SealedAssetID: asset.ID,
 		EventCount:    count,
+		BloomB64:      bloomB64,
 		CreatedAt:     now,
 	}, nil
 }
 
 func (s *Store) ListSealedSegments(ctx context.Context, roomID string) ([]SealedSegment, error) {
 	resp, err := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
-		SQL:         `SELECT room_id, segment_id, seq_start, seq_end, sealed_asset_id, event_count, created_at FROM pabal_chat_segments WHERE room_id = ? ORDER BY seq_end DESC`,
+		SQL:         `SELECT room_id, segment_id, seq_start, seq_end, sealed_asset_id, event_count, COALESCE(bloom_b64, ''), created_at FROM pabal_chat_segments WHERE room_id = ? ORDER BY seq_end DESC`,
 		Args:        []any{roomID},
 		Consistency: s.rhiza.readConsistency(),
 	})
@@ -270,7 +263,7 @@ func (s *Store) ListSealedSegments(ctx context.Context, roomID string) ([]Sealed
 	}
 	out := make([]SealedSegment, 0, len(resp.Rows))
 	for _, row := range resp.Rows {
-		if len(row) < 7 {
+		if len(row) < 8 {
 			continue
 		}
 		out = append(out, SealedSegment{
@@ -280,7 +273,8 @@ func (s *Store) ListSealedSegments(ctx context.Context, roomID string) ([]Sealed
 			SeqEnd:        asInt64(row[3]),
 			SealedAssetID: asString(row[4]),
 			EventCount:    int(asInt64(row[5])),
-			CreatedAt:     asString(row[6]),
+			BloomB64:      asString(row[6]),
+			CreatedAt:     asString(row[7]),
 		})
 	}
 	return out, nil
@@ -468,8 +462,9 @@ func (s *Store) DeleteMessageWithArchive(ctx context.Context, roomID, participan
 		return ChatEvent{}, ErrNotFound
 	}
 	var foundAuthor string
+	msgKey := bloomMessageKey(messageID)
 	for _, seg := range segs {
-		evts, fErr := segCache.FetchSegmentEvents(ctx, room.WorkspaceID, seg, blobs)
+		evts, fErr := segCache.FetchSegmentEventsForKey(ctx, room.WorkspaceID, seg, blobs, msgKey)
 		if fErr != nil {
 			continue
 		}
@@ -538,7 +533,7 @@ func (s *Store) ListEventsAfterWithArchiveOptions(ctx context.Context, room Room
 		if seg.SeqEnd <= afterSeq || seg.SeqStart > room.EvictedThroughSeq {
 			continue
 		}
-		evts, fErr := segCache.FetchSegmentEvents(ctx, room.WorkspaceID, seg, blobs)
+		evts, fErr := segCache.FetchSegmentEventsAfter(ctx, room.WorkspaceID, seg, blobs, afterSeq)
 		if fErr != nil {
 			return nil, nil, 0, fmt.Errorf("fetch cold segment %s: %w", seg.SegmentID, fErr)
 		}
@@ -653,8 +648,9 @@ func (s *Store) HasAttachmentWithArchive(ctx context.Context, room Room, assetID
 	if sdErr != nil {
 		return false, AttachPayload{}, sdErr
 	}
+	assetKey := bloomAssetKey(assetID)
 	for i := len(segs) - 1; i >= 0; i-- {
-		evts, fErr := segCache.FetchSegmentEvents(ctx, room.WorkspaceID, segs[i], blobs)
+		evts, fErr := segCache.FetchSegmentEventsForKey(ctx, room.WorkspaceID, segs[i], blobs, assetKey)
 		if fErr != nil {
 			return false, AttachPayload{}, fmt.Errorf("fetch cold segment %s: %w", segs[i].SegmentID, fErr)
 		}
@@ -699,9 +695,10 @@ func (s *Store) GetMessageWithArchive(ctx context.Context, room Room, messageID,
 		return MessageView{}, ErrNotFound
 	}
 	var matchingEvts []ChatEvent
+	msgKey := bloomMessageKey(messageID)
 	for i := len(segs) - 1; i >= 0; i-- {
 		seg := segs[i]
-		evts, fErr := segCache.FetchSegmentEvents(ctx, room.WorkspaceID, seg, blobs)
+		evts, fErr := segCache.FetchSegmentEventsForKey(ctx, room.WorkspaceID, seg, blobs, msgKey)
 		if fErr != nil {
 			continue
 		}
@@ -781,7 +778,8 @@ func (s *Store) SweepAutoArchiveSegments(ctx context.Context, blobs BlobStore, c
 	return sealedCount
 }
 
-// RunAutoArchiveWorker periodically runs SweepAutoArchiveSegments until ctx is canceled.
+// RunAutoArchiveWorker periodically acquires a fenced Rhiza worker lease and
+// runs auto-archive sealing and small-segment compaction until ctx is canceled.
 func RunAutoArchiveWorker(ctx context.Context, store *Store, blobs BlobStore, cfg ArchiveConfig) {
 	if store == nil || blobs == nil {
 		return
@@ -790,6 +788,10 @@ func RunAutoArchiveWorker(ctx context.Context, store *Store, blobs BlobStore, cf
 	if interval <= 0 {
 		interval = DefaultArchiveSweepEvery
 	}
+	holderID, err := newRandomID("worker")
+	if err != nil {
+		holderID = fmt.Sprintf("worker-%d", time.Now().UnixNano())
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -797,9 +799,7 @@ func RunAutoArchiveWorker(ctx context.Context, store *Store, blobs BlobStore, cf
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if n := store.SweepAutoArchiveSegments(ctx, blobs, cfg); n > 0 {
-				log.Printf("pabal auto-archive sealed %d room segment(s)", n)
-			}
+			runFencedArchiveTick(ctx, store, blobs, nil, cfg, holderID)
 		}
 	}
 }

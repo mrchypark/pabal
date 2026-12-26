@@ -293,7 +293,7 @@ type LifecyclePayload struct {
 	ClaimedPrincipal    string `json:"claimed_principal,omitempty"`
 }
 
-// SealedSegment records an immutable NDJSON cold archive segment stored in BlobStore.
+// SealedSegment records an immutable cold archive segment stored in BlobStore.
 type SealedSegment struct {
 	RoomID        string `json:"room_id"`
 	SegmentID     string `json:"segment_id"`
@@ -301,6 +301,7 @@ type SealedSegment struct {
 	SeqEnd        int64  `json:"seq_end"`
 	SealedAssetID string `json:"sealed_asset_id"`
 	EventCount    int    `json:"event_count"`
+	BloomB64      string `json:"bloom_b64,omitempty"`
 	CreatedAt     string `json:"created_at"`
 }
 
