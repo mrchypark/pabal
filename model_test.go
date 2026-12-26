@@ -1,36 +1,52 @@
 package pabal
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateIDAndTitle(t *testing.T) {
 	if !ValidID("room_123-abc.0") {
 		t.Fatal("expected valid id")
 	}
-	for _, bad := range []string{"", "../bad", "a/b", " room", "bad space"} {
+	if !ValidID(strings.Repeat("a", 128)) {
+		t.Fatal("expected 128-byte id to be valid")
+	}
+	for _, bad := range []string{"", "../bad", "a/b", " room", "bad space", ".leadingdot", "_leading", "-leading", strings.Repeat("a", 129)} {
 		if ValidID(bad) {
 			t.Fatalf("expected %q to be invalid", bad)
 		}
 	}
-	if _, err := ValidateTitle("  Project Sync  "); err != nil {
-		t.Fatalf("unexpected title error: %v", err)
+	if got, err := ValidateTitle("  Project Sync  "); err != nil || got != "Project Sync" {
+		t.Fatalf("ValidateTitle got=%q err=%v", got, err)
 	}
-	if _, err := ValidateTitle("   "); err == nil {
-		t.Fatal("expected empty title error")
+	for _, bad := range []string{"   ", strings.Repeat("a", 201), string([]byte{0xff, 0xfe})} {
+		if _, err := ValidateTitle(bad); err == nil {
+			t.Fatalf("expected invalid title error for len=%d", len(bad))
+		}
 	}
 }
 
 func TestValidateBodyAndAttachment(t *testing.T) {
-	if _, err := ValidateBody("hello world"); err != nil {
-		t.Fatalf("unexpected body error: %v", err)
+	if got, err := ValidateBody("  hello world  "); err != nil || got != "hello world" {
+		t.Fatalf("ValidateBody got=%q err=%v", got, err)
 	}
-	if _, err := ValidateBody(" "); err == nil {
-		t.Fatal("expected empty body error")
+	for _, bad := range []string{" ", strings.Repeat("x", MaxBodyBytes+1), string([]byte{0xff, 0xfe})} {
+		if _, err := ValidateBody(bad); err == nil {
+			t.Fatalf("expected invalid body error for len=%d", len(bad))
+		}
 	}
 	if got, err := ValidateAttachment("image/PNG; charset=binary", 1024); err != nil || got != "image/png" {
 		t.Fatalf("ValidateAttachment got=%q err=%v", got, err)
 	}
 	if _, err := ValidateAttachment("text/html", 1024); err == nil {
 		t.Fatal("expected text/html to be rejected")
+	}
+	if _, err := ValidateAttachment("image/png", 0); err == nil {
+		t.Fatal("expected zero-size attachment to be rejected")
+	}
+	if _, err := ValidateAttachment("image/png", -1); err == nil {
+		t.Fatal("expected negative-size attachment to be rejected")
 	}
 	if _, err := ValidateAttachment("image/png", MaxAttachmentBytes+1); err == nil {
 		t.Fatal("expected oversized attachment to be rejected")
@@ -78,5 +94,23 @@ func TestShouldNotifyEvent(t *testing.T) {
 	}
 	if ShouldNotifyEvent(NotifyDigestOnly, ev, "p2", "alice") {
 		t.Fatal("digest_only must not trigger live alerts")
+	}
+	if !ShouldNotifyEvent("", ev, "p2", "alice") {
+		t.Fatal("empty policy should default to NotifyAll")
+	}
+	if ShouldNotifyEvent(NotificationPolicy("unknown"), ev, "p2", "alice") {
+		t.Fatal("unknown policy should not notify")
+	}
+	evAll := ChatEvent{ParticipantID: "p1", Kind: KindPost, PayloadJSON: `{"body":"ping @everyone"}`}
+	if !ShouldNotifyEvent(NotifyMentionsAndShared, evAll, "p3", "bob") {
+		t.Fatal("@everyone mention should notify")
+	}
+	evBadJSON := ChatEvent{ParticipantID: "p1", Kind: KindPost, PayloadJSON: `{bad`}
+	if ShouldNotifyEvent(NotifyMentionsAndShared, evBadJSON, "p2", "alice") {
+		t.Fatal("malformed payload JSON should not notify under mentions_and_shared")
+	}
+	evReact := ChatEvent{ParticipantID: "p1", Kind: KindReact, PayloadJSON: `{"emoji":"👍","added":true}`}
+	if ShouldNotifyEvent(NotifyAll, evReact, "p2", "alice") {
+		t.Fatal("reaction events should not notify")
 	}
 }

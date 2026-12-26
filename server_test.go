@@ -301,8 +301,13 @@ func TestAutoArchiveSweepAndPeerCacheReuse(t *testing.T) {
 		t.Fatalf("Pod B peer fetch: len=%d err=%v", len(evts), err)
 	}
 
-	// Shut down Pod A: Pod B serves from its own daramjwee Tier-0 cache.
+	// Shut down Pod A and clear Pod B's decoded map so we actually verify daramjwee Tier-0 hit.
 	peerSrv.Close()
+	podBCache.decMu.Lock()
+	clear(podBCache.decoded)
+	podBCache.decodedOrder.Init()
+	podBCache.decodedBytes = 0
+	podBCache.decMu.Unlock()
 	if evts, err := podBCache.FetchSegmentEvents(ctx, "ws1", segs[0], nil); err != nil || len(evts) != 4 {
 		t.Fatalf("Pod B local tier-0 hit: len=%d err=%v", len(evts), err)
 	}

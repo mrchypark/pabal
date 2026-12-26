@@ -212,38 +212,76 @@ func (a directRhizaApp) Ready(ctx context.Context) error {
 
 // OpenLocalRhiza opens an embedded single-node Rhiza database at dir and applies migrations.
 func OpenLocalRhiza(ctx context.Context, dir string) (*RhizaStore, error) {
-	db, err := rhiza.Open(ctx, rhiza.Config{
+	return OpenLocalRhizaWithConfig(ctx, rhiza.Config{
 		Local:   true,
 		DataDir: dir,
 		NodeID:  "pabal-1",
 	})
+}
+
+// OpenLocalRhizaWithConfig opens an embedded single-node Rhiza database with custom
+// rhiza v0.55+ runtime tuning (WALSyncInterval, WALGroupCommitDelay, etc.) and applies migrations.
+func OpenLocalRhizaWithConfig(ctx context.Context, cfg rhiza.Config) (*RhizaStore, error) {
+	cfg.Local = true
+	if strings.TrimSpace(cfg.NodeID) == "" {
+		cfg.NodeID = "pabal-1"
+	}
+	db, err := rhiza.Open(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open rhiza: %w", err)
 	}
-	return NewRhizaStore(ctx, directRhizaApp{DB: db}, true)
+	rs, err := NewRhizaStore(ctx, directRhizaApp{DB: db}, true)
+	if err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	return rs, nil
 }
 
-// OpenRhizaFromEnv opens Rhiza from managedruntime or RHIZA_* environment
-// variables when configured, falling back to an embedded local store at defaultDir.
-func OpenRhizaFromEnv(ctx context.Context, defaultDir string) (*RhizaStore, error) {
-	if app, err := managedruntime.OpenAppFromEnvironment(ctx); err == nil && app != nil {
-		return NewRhizaStore(ctx, app, false)
-	}
-	hasRhizaEnv := false
-	for _, key := range []string{"RHIZA_DATA_DIR", "RHIZA_CLUSTER_MEMBERS", "RHIZA_OBJSTORE_PROVIDER", "RHIZA_OBJSTORE_BUCKET"} {
-		if strings.TrimSpace(os.Getenv(key)) != "" {
-			hasRhizaEnv = true
-			break
+func hasAnyRhizaEnv() bool {
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(k, "RHIZA_") && strings.TrimSpace(v) != "" {
+			return true
 		}
 	}
-	if !hasRhizaEnv {
+	return false
+}
+
+func hasManagedRuntimeEnv() bool {
+	for _, key := range []string{"RHIZA_APP_MODE", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "RHIZA_PVC_CONFIG"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// OpenRhizaFromEnv opens Rhiza from managedruntime or any RHIZA_* environment
+// variables when configured, falling back to an embedded local store at defaultDir.
+// When managed-runtime / operator env vars are present, startup errors fail closed.
+func OpenRhizaFromEnv(ctx context.Context, defaultDir string) (*RhizaStore, error) {
+	if hasManagedRuntimeEnv() {
+		app, err := managedruntime.OpenAppFromEnvironment(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("open rhiza managedruntime: %w", err)
+		}
+		isLocal := false
+		if cfg, cErr := managedruntime.AppConfigFromEnvironment(); cErr == nil && cfg != nil {
+			isLocal = cfg.Local
+		}
+		rs, err := NewRhizaStore(ctx, app, isLocal)
+		if err != nil {
+			return nil, errors.Join(err, app.Close())
+		}
+		return rs, nil
+	}
+	if !hasAnyRhizaEnv() {
 		return OpenLocalRhiza(ctx, defaultDir)
 	}
 	cfg, err := rhiza.ConfigFromEnv()
 	if err != nil {
 		return nil, fmt.Errorf("rhiza config from env: %w", err)
 	}
-	if strings.TrimSpace(cfg.DataDir) == "" {
+	if strings.TrimSpace(os.Getenv("RHIZA_DATA_DIR")) == "" && defaultDir != "" {
 		cfg.DataDir = defaultDir
 	}
 	if len(cfg.Members) == 0 {
@@ -251,12 +289,24 @@ func OpenRhizaFromEnv(ctx context.Context, defaultDir string) (*RhizaStore, erro
 		if strings.TrimSpace(cfg.NodeID) == "" {
 			cfg.NodeID = "pabal-1"
 		}
+		// rhiza.ConfigFromEnv defaults BindAddr/PeerAddr for clustered mode;
+		// clear them when auto-selecting local mode unless explicitly set by env.
+		if strings.TrimSpace(os.Getenv("RHIZA_BIND_ADDR")) == "" {
+			cfg.BindAddr = ""
+		}
+		if strings.TrimSpace(os.Getenv("RHIZA_PEER_ADDR")) == "" {
+			cfg.PeerAddr = ""
+		}
 	}
 	db, err := rhiza.Open(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open rhiza from env: %w", err)
 	}
-	return NewRhizaStore(ctx, directRhizaApp{DB: db}, cfg.Local)
+	rs, err := NewRhizaStore(ctx, directRhizaApp{DB: db}, cfg.Local)
+	if err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	return rs, nil
 }
 
 // NewRhizaStore wraps an existing managedruntime.App (or *rhiza.DB via WrapRhizaDB)
@@ -319,14 +369,45 @@ func (s *RhizaStore) readConsistency() string {
 	return rhiza.ConsistencyLocal
 }
 
+// ExecuteAsync executes a write with rhiza.WithAsyncWrite (skips foreground
+// object-store/local-backup barriers while retaining quorum/local WAL durability).
 func (s *RhizaStore) ExecuteAsync(ctx context.Context, req rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error) {
 	if s == nil || s.db == nil {
 		return rhiza.ExecuteResponse{}, errors.New("rhiza store is not open")
 	}
-	if s.local {
-		return s.db.Execute(ctx, req)
-	}
 	return s.db.Execute(rhiza.WithAsyncWrite(ctx), req)
+}
+
+// App returns the underlying managedruntime.App for operator guard-probe integration.
+func (s *RhizaStore) App() managedruntime.App {
+	if s == nil {
+		return nil
+	}
+	return s.db
+}
+
+// ObjectStoreStats returns Rhiza object-store statistics when backed by an embedded *rhiza.DB.
+func (s *RhizaStore) ObjectStoreStats() (rhiza.ObjectStoreStats, bool) {
+	if s == nil || s.db == nil {
+		return rhiza.ObjectStoreStats{}, false
+	}
+	if st, ok := s.db.(interface {
+		ObjectStoreStats() (rhiza.ObjectStoreStats, bool)
+	}); ok {
+		return st.ObjectStoreStats()
+	}
+	return rhiza.ObjectStoreStats{}, false
+}
+
+// EphemeralDrops returns the count of dropped ephemeral pub/sub messages when supported.
+func (s *RhizaStore) EphemeralDrops() uint64 {
+	if s == nil || s.db == nil {
+		return 0
+	}
+	if d, ok := s.db.(interface{ EphemeralDrops() uint64 }); ok {
+		return d.EphemeralDrops()
+	}
+	return 0
 }
 
 func (s *RhizaStore) WatchTables(tables ...string) (<-chan uint64, func(), error) {

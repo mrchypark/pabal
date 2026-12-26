@@ -249,6 +249,44 @@ func unmarshalJSONFast(data []byte, v any) error {
 	return gojson.Unmarshal(data, v)
 }
 
+// decodeJSONBody decodes a bounded JSON request body using goccy/go-json,
+// rejects trailing tokens, and writes 413 or 400 on failure.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any, allowEmpty bool) bool {
+	if r.Body == nil {
+		if allowEmpty {
+			return true
+		}
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return false
+	}
+	limited := http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := gojson.NewDecoder(limited)
+	err := dec.Decode(dst)
+	if err != nil {
+		if allowEmpty && errors.Is(err, io.EOF) {
+			return true
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return false
+		}
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return false
+	}
+	var trailing any
+	if tErr := dec.Decode(&trailing); !errors.Is(tErr, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(tErr, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return false
+		}
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
 // writeJSONNegotiated encodes payload as JSON and compresses it with zstd/gzip
 // when the client advertises support via Accept-Encoding.
 func writeJSONNegotiated(w http.ResponseWriter, r *http.Request, status int, payload any) {
