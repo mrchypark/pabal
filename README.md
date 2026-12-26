@@ -41,8 +41,19 @@ Workspace requests are authorized through the pluggable `Authorizer` interface b
 | `PABAL_ARCHIVE_MAX_AGE` | `168h` | Unsealed age threshold for auto-sealing |
 | `PABAL_ARCHIVE_HOT_WINDOW` | `100` | Recent events retained hot in Rhiza after sealing |
 | `PABAL_ARCHIVE_SWEEP_INTERVAL` | `5m` | Auto-archive sweep interval |
-| `PABAL_CACHE_MAX_BYTES` | `67108864` (64 MiB) | `daramjwee` `MemStore` capacity |
+| `PABAL_CACHE_MAX_BYTES` | `67108864` (64 MiB) | `daramjwee` `MemStore` Tier-0 capacity |
+| `PABAL_CACHE_DISK_DIR` | _(empty)_ | Optional `daramjwee` Tier-1 local disk cache directory |
+| `PABAL_CACHE_DISK_MAX_BYTES` | `268435456` (256 MiB) | `daramjwee` Tier-1 local disk cache capacity |
 | `PABAL_CACHE_TTL` | `15m` | `daramjwee` cache freshness TTL |
+| `PABAL_ARTIFACT_URL` | _(empty)_ | External HTTP content-addressed blob/artifact service base URL (falls back to in-memory `MemBlobStore` when empty) |
+| `PABAL_ARTIFACT_COLLECTION` | _(empty)_ | Optional collection namespace for `/api/v1/artifact/workspaces/{ws}/collections/{col}/blobs` (uses `/api/v1/blobs/workspaces/{ws}` when empty) |
+| `PABAL_ARTIFACT_TIMEOUT` | `30s` | HTTP timeout for external blob/artifact store requests |
+| `PABAL_INVITE_URL_PREFIX` | _(empty)_ | Optional URL prefix prepended to generated `invite_url` responses |
+| `PABAL_GUEST_COOKIE_NAME` | `pabal_chat_guest` | Cookie name used for guest session authentication |
+| `PABAL_GUEST_TOKEN_HEADER` | `X-Pabal-Guest-Token` | Header name used for guest session authentication |
+| `PABAL_AGENT_URL` | _(empty)_ | Optional external HTTP agent runtime endpoint for `POST .../agent` |
+| `PABAL_AGENT_TOKEN` | _(empty)_ | Optional bearer token sent to `PABAL_AGENT_URL` |
+| `PABAL_AGENT_TIMEOUT` | `60s` | HTTP timeout for external agent invocations |
 | `PABAL_ADVERTISE_URL` | auto (`POD_IP`) | Peer-reachable HTTP base URL for cross-pod cache reuse |
 | `PABAL_INTERNAL_TOKEN` | _(empty)_ | Shared token for `/api/v1/internal/cache/` |
 | `PABAL_ALERT_WEBHOOK_URL` | _(empty)_ | Optional webhook for alert metadata notifications |
