@@ -584,6 +584,20 @@ func (s *RhizaStore) migrate(ctx context.Context) error {
 )`},
 			},
 		},
+		{
+			Version: 2,
+			Name:    "pabal_chat_segment_bloom_and_worker_leases",
+			Statements: []rhiza.SQLStatement{
+				{SQL: `ALTER TABLE pabal_chat_segments ADD COLUMN bloom_b64 TEXT NOT NULL DEFAULT ''`},
+				{SQL: `CREATE TABLE IF NOT EXISTS pabal_chat_worker_leases (
+    lease_name TEXT PRIMARY KEY,
+    holder_id TEXT NOT NULL,
+    lease_epoch INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)`},
+			},
+		},
 	})
 }
 

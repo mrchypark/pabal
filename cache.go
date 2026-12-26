@@ -21,43 +21,60 @@ import (
 	kitlog "github.com/go-kit/log"
 	"github.com/mrchypark/daramjwee"
 	"github.com/mrchypark/daramjwee/pkg/policy"
+	"github.com/mrchypark/daramjwee/pkg/store/filestore"
 	"github.com/mrchypark/daramjwee/pkg/store/memstore"
 )
 
 const (
-	DefaultArchiveMinEvents    = 500
-	DefaultArchiveMaxAge       = 7 * 24 * time.Hour
-	DefaultArchiveHotWindow    = 100
-	DefaultArchiveSweepEvery   = 5 * time.Minute
-	DefaultCacheMaxBytes       = int64(64 << 20) // 64 MiB
-	DefaultCacheTTL            = 15 * time.Minute
-	cacheDirEphemeralTopic     = "pabal:cache:dir"
-	InternalCachePathPrefix    = "/api/v1/internal/cache/"
-	InternalCacheTokenHeader   = "X-Pabal-Internal-Token"
+	DefaultArchiveMinEvents       = 500
+	DefaultArchiveMaxAge          = 7 * 24 * time.Hour
+	DefaultArchiveHotWindow       = 100
+	DefaultArchiveSweepEvery      = 5 * time.Minute
+	DefaultCacheMaxBytes          = int64(64 << 20)  // 64 MiB Tier-0 RAM
+	DefaultCacheDiskMaxBytes      = int64(256 << 20) // 256 MiB Tier-1 Disk (when enabled)
+	DefaultCacheTTL               = 15 * time.Minute
+	DefaultCompactMinSegments     = 4
+	DefaultCompactSmallThreshold  = 200
+	DefaultCompactMaxEvents       = 2000
+	DefaultWorkerLeaseTTL         = 2 * time.Minute
+	cacheDirEphemeralTopic        = "pabal:cache:dir"
+	InternalCachePathPrefix       = "/api/v1/internal/cache/"
+	InternalCacheTokenHeader      = "X-Pabal-Internal-Token"
 )
 
-// ArchiveConfig controls automatic cold segment sealing and pod-local daramjwee
-// caching with Rhiza cross-pod peer cache discovery.
+// ArchiveConfig controls automatic cold segment sealing, compaction, and
+// pod-local daramjwee Tier-0/Tier-1 caching with Rhiza peer cache discovery.
 type ArchiveConfig struct {
-	SealMinEvents    int
-	SealMaxAge       time.Duration
-	HotWindowEvents  int
-	SweepInterval    time.Duration
-	CacheMaxBytes    int64
-	CacheTTL         time.Duration
-	PeerAdvertiseURL string
-	InternalToken    string
+	SealMinEvents              int
+	SealMaxAge                 time.Duration
+	HotWindowEvents            int
+	SweepInterval              time.Duration
+	CacheMaxBytes              int64
+	CacheDiskDir               string
+	CacheDiskMaxBytes          int64
+	CacheTTL                   time.Duration
+	PeerAdvertiseURL           string
+	InternalToken              string
+	CompactMinSegments         int
+	CompactSmallEventThreshold int
+	CompactMaxEvents           int
+	WorkerLeaseTTL             time.Duration
 }
 
-// DefaultArchiveConfig returns default sealing and caching thresholds.
+// DefaultArchiveConfig returns default sealing, compaction, and caching thresholds.
 func DefaultArchiveConfig() ArchiveConfig {
 	return ArchiveConfig{
-		SealMinEvents:   DefaultArchiveMinEvents,
-		SealMaxAge:      DefaultArchiveMaxAge,
-		HotWindowEvents: DefaultArchiveHotWindow,
-		SweepInterval:   DefaultArchiveSweepEvery,
-		CacheMaxBytes:   DefaultCacheMaxBytes,
-		CacheTTL:        DefaultCacheTTL,
+		SealMinEvents:              DefaultArchiveMinEvents,
+		SealMaxAge:                 DefaultArchiveMaxAge,
+		HotWindowEvents:            DefaultArchiveHotWindow,
+		SweepInterval:              DefaultArchiveSweepEvery,
+		CacheMaxBytes:              DefaultCacheMaxBytes,
+		CacheDiskMaxBytes:          DefaultCacheDiskMaxBytes,
+		CacheTTL:                   DefaultCacheTTL,
+		CompactMinSegments:         DefaultCompactMinSegments,
+		CompactSmallEventThreshold: DefaultCompactSmallThreshold,
+		CompactMaxEvents:           DefaultCompactMaxEvents,
+		WorkerLeaseTTL:             DefaultWorkerLeaseTTL,
 	}
 }
 
@@ -92,6 +109,12 @@ func ArchiveConfigFromEnv() ArchiveConfig {
 	if v := strings.TrimSpace(os.Getenv("PABAL_CACHE_TTL")); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			cfg.CacheTTL = d
+		}
+	}
+	cfg.CacheDiskDir = strings.TrimSpace(os.Getenv("PABAL_CACHE_DISK_DIR"))
+	if v := strings.TrimSpace(os.Getenv("PABAL_CACHE_DISK_MAX_BYTES")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			cfg.CacheDiskMaxBytes = n
 		}
 	}
 	cfg.InternalToken = strings.TrimSpace(os.Getenv("PABAL_INTERNAL_TOKEN"))
@@ -157,9 +180,26 @@ func NewSegmentCache(store *RhizaStore, cfg ArchiveConfig) (*SegmentCache, error
 		cfg.CacheTTL = DefaultCacheTTL
 	}
 	tier0 := memstore.New(cfg.CacheMaxBytes, policy.NewSieve())
+	tiers := []daramjwee.Store{tier0}
+	if dir := strings.TrimSpace(cfg.CacheDiskDir); dir != "" {
+		diskMax := cfg.CacheDiskMaxBytes
+		if diskMax <= 0 {
+			diskMax = DefaultCacheDiskMaxBytes
+		}
+		tier1, fErr := filestore.New(
+			dir,
+			kitlog.NewNopLogger(),
+			filestore.WithCapacity(diskMax),
+			filestore.WithEviction(policy.NewSieve()),
+		)
+		if fErr != nil {
+			return nil, fmt.Errorf("init daramjwee tier-1 disk cache: %w", fErr)
+		}
+		tiers = append(tiers, tier1)
+	}
 	dj, err := daramjwee.New(
 		kitlog.NewNopLogger(),
-		daramjwee.WithTiers(tier0),
+		daramjwee.WithTiers(tiers...),
 		daramjwee.WithFreshness(cfg.CacheTTL, 30*time.Second),
 		daramjwee.WithOpTimeout(10*time.Second),
 	)
@@ -520,7 +560,98 @@ func fetchSegmentEventsDirect(ctx context.Context, workspaceID string, seg Seale
 	return parseNDJSONEvents(rawBytes)
 }
 
+func (c *SegmentCache) getFromLocalTiers(ctx context.Context, segmentID string) ([]ChatEvent, bool) {
+	if c == nil || c.cache == nil || segmentID == "" {
+		return nil, false
+	}
+	resp, err := c.cache.Get(ctx, segmentID, daramjwee.GetRequest{}, localOnlyFetcher{})
+	if err != nil || resp == nil || resp.Body == nil {
+		return nil, false
+	}
+	rawBytes, readErr := io.ReadAll(resp)
+	_ = resp.Close()
+	if readErr != nil {
+		return nil, false
+	}
+	evts, parseErr := parseNDJSONEvents(rawBytes)
+	if parseErr != nil {
+		return nil, false
+	}
+	c.putDecoded(segmentID, evts)
+	return evts, true
+}
+
+// FetchSegmentEventsForKey uses the segment's Bloom filter (0 I/O skip when absent),
+// local decoded/daramjwee tiers, and PABALSEG per-block Bloom + ContentRange partial
+// reads on cache miss so point lookups only download matching blocks.
+func (c *SegmentCache) FetchSegmentEventsForKey(ctx context.Context, workspaceID string, seg SealedSegment, blobs BlobStore, bloomKey string) ([]ChatEvent, error) {
+	if bloomKey != "" && seg.BloomB64 != "" {
+		if bf := decodeBloomBase64(seg.BloomB64); bf != nil && !bf.MayContain(bloomKey) {
+			return nil, nil
+		}
+	}
+	if evts, ok := c.getDecoded(seg.SegmentID); ok {
+		return evts, nil
+	}
+	if evts, ok := c.getFromLocalTiers(ctx, seg.SegmentID); ok {
+		return evts, nil
+	}
+	if blobs != nil && bloomKey != "" {
+		footer, ok, err := fetchSegmentFooterRange(ctx, workspaceID, seg.SealedAssetID, blobs)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			if bf := decodeBloomBase64(footer.BloomB64); bf != nil && !bf.MayContain(bloomKey) {
+				return nil, nil
+			}
+			matched := filterBlocksByBloom(footer.Blocks, bloomKey)
+			if len(matched) == 0 {
+				return nil, nil
+			}
+			if len(matched) < len(footer.Blocks) {
+				return fetchSegmentBlocksRange(ctx, workspaceID, seg.SealedAssetID, blobs, matched)
+			}
+		}
+	}
+	return c.FetchSegmentEvents(ctx, workspaceID, seg, blobs)
+}
+
+// FetchSegmentEventsAfter uses local decoded/daramjwee tiers first, then PABALSEG
+// block indexes + ContentRange partial reads when afterSeq falls inside a segment.
+func (c *SegmentCache) FetchSegmentEventsAfter(ctx context.Context, workspaceID string, seg SealedSegment, blobs BlobStore, afterSeq int64) ([]ChatEvent, error) {
+	if seg.SeqEnd <= afterSeq {
+		return nil, nil
+	}
+	if evts, ok := c.getDecoded(seg.SegmentID); ok {
+		return evts, nil
+	}
+	if evts, ok := c.getFromLocalTiers(ctx, seg.SegmentID); ok {
+		return evts, nil
+	}
+	if blobs != nil && afterSeq >= seg.SeqStart {
+		footer, ok, err := fetchSegmentFooterRange(ctx, workspaceID, seg.SealedAssetID, blobs)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			matched := filterBlocksBySeq(footer.Blocks, afterSeq)
+			if len(matched) == 0 {
+				return nil, nil
+			}
+			if len(matched) < len(footer.Blocks) {
+				return fetchSegmentBlocksRange(ctx, workspaceID, seg.SealedAssetID, blobs, matched)
+			}
+		}
+	}
+	return c.FetchSegmentEvents(ctx, workspaceID, seg, blobs)
+}
+
 func parseNDJSONEvents(data []byte) ([]ChatEvent, error) {
+	return parseNDJSONEventsAuto(data)
+}
+
+func parseNDJSONEventsRaw(data []byte) ([]ChatEvent, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
