@@ -6,7 +6,6 @@ import (
 	"container/list"
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -208,7 +207,7 @@ func (c *SegmentCache) Close() {
 func (c *SegmentCache) watchPeerHints(ch <-chan []byte) {
 	for rawMsg := range ch {
 		var hint peerCacheHint
-		if json.Unmarshal(rawMsg, &hint) != nil {
+		if unmarshalJSONFast(rawMsg, &hint) != nil {
 			continue
 		}
 		c.recordPeerHint(hint)
@@ -270,7 +269,7 @@ func (c *SegmentCache) advertiseCached(ctx context.Context, segmentID string) {
 	if c == nil || c.rhiza == nil || c.cfg.PeerAdvertiseURL == "" || segmentID == "" {
 		return
 	}
-	payload, err := json.Marshal(peerCacheHint{
+	payload, err := marshalJSONFast(peerCacheHint{
 		SegmentID: segmentID,
 		PeerURL:   c.cfg.PeerAdvertiseURL,
 		ExpiresAt: time.Now().Add(c.cfg.CacheTTL).Unix(),

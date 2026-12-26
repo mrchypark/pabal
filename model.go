@@ -11,7 +11,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"mime"
@@ -428,7 +427,7 @@ func ShouldNotifyEvent(policy NotificationPolicy, ev ChatEvent, receiverParticip
 			return false
 		}
 		var payload TextPayload
-		if err := json.Unmarshal([]byte(ev.PayloadJSON), &payload); err != nil {
+		if err := unmarshalJSONFast([]byte(ev.PayloadJSON), &payload); err != nil {
 			return false
 		}
 		lower := strings.ToLower(payload.Body)

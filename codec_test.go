@@ -286,12 +286,12 @@ func TestCompactFormatBodyPreviewAndSingleMessageFetch(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("compact preview: %d %s", rec.Code, rec.Body.String())
 	}
-	plain := rec.Body.Bytes()
-	if rec.Header().Get("Content-Encoding") == "zstd" {
-		plain, err = decompressZstd(plain)
-		if err != nil {
-			t.Fatalf("decompressZstd: %v", err)
-		}
+	if rec.Header().Get("Content-Encoding") != "zstd" {
+		t.Fatalf("expected zstd Content-Encoding for compact preview, got %q", rec.Header().Get("Content-Encoding"))
+	}
+	plain, err := decompressZstd(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("decompressZstd: %v", err)
 	}
 	var compact compactEventsPayload
 	if err := json.Unmarshal(plain, &compact); err != nil {
@@ -314,12 +314,12 @@ func TestCompactFormatBodyPreviewAndSingleMessageFetch(t *testing.T) {
 	if recFull.Code != http.StatusOK {
 		t.Fatalf("get single message: %d %s", recFull.Code, recFull.Body.String())
 	}
-	fullBytes := recFull.Body.Bytes()
-	if recFull.Header().Get("Content-Encoding") == "zstd" {
-		fullBytes, err = decompressZstd(fullBytes)
-		if err != nil {
-			t.Fatalf("decompressZstd single msg: %v", err)
-		}
+	if recFull.Header().Get("Content-Encoding") != "zstd" {
+		t.Fatalf("expected zstd Content-Encoding for single message, got %q", recFull.Header().Get("Content-Encoding"))
+	}
+	fullBytes, err := decompressZstd(recFull.Body.Bytes())
+	if err != nil {
+		t.Fatalf("decompressZstd single msg: %v", err)
 	}
 	var gotSingle struct {
 		Message MessageView `json:"message"`
@@ -378,10 +378,15 @@ func TestMetaCacheInvalidationOnRevokeDeleteAndNotify(t *testing.T) {
 	req.Header.Set("X-Pabal-Subject", "owner")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("owner events after guest revoke: %d %s", rec.Code, rec.Body.String())
+	}
 	var evResp struct {
 		Messages []MessageView `json:"messages"`
 	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &evResp)
+	if err := json.Unmarshal(rec.Body.Bytes(), &evResp); err != nil {
+		t.Fatalf("unmarshal owner events: %v", err)
+	}
 	if len(evResp.Messages) != 1 || evResp.Messages[0].ParticipantName != "Guest Alice" {
 		t.Fatalf("expected revoked guest display name preserved, got %+v", evResp.Messages)
 	}

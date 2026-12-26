@@ -2,7 +2,6 @@ package pabal
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -396,7 +395,7 @@ func (s *Store) JoinGuest(ctx context.Context, rawInviteToken, displayName strin
 	if err != nil {
 		return Room{}, Participant{}, "", ChatEvent{}, err
 	}
-	payloadBytes, _ := json.Marshal(LifecyclePayload{InviteID: inv.InviteID, TargetParticipantID: partID})
+	payloadBytes, _ := marshalJSONFast(LifecyclePayload{InviteID: inv.InviteID, TargetParticipantID: partID})
 	now := s.nowRFC3339()
 
 	seq, err := s.allocateSeqAndExec(ctx, room.ID, "join-"+eventID, []rhiza.SQLStatement{{
@@ -682,8 +681,11 @@ func (s *Store) UpdateNotificationPolicy(ctx context.Context, roomID, participan
 			Args: []any{string(policy), roomID, participantID},
 		}},
 	})
-	if err != nil || res.Status != rhiza.MutationCommitted {
+	if err != nil {
 		return fmt.Errorf("update notification policy: %w", err)
+	}
+	if res.Status != rhiza.MutationCommitted {
+		return fmt.Errorf("%w: update notification policy rejected (%s)", ErrConflict, res.Status)
 	}
 	s.bumpRoomVersion(roomID)
 	return nil
@@ -700,8 +702,11 @@ func (s *Store) MarkRoomRead(ctx context.Context, roomID, participantID string, 
 			Args: []any{seq, roomID, participantID},
 		}},
 	})
-	if err != nil || res.Status != rhiza.MutationCommitted {
+	if err != nil {
 		return fmt.Errorf("mark room read: %w", err)
+	}
+	if res.Status != rhiza.MutationCommitted {
+		return fmt.Errorf("%w: mark room read rejected (%s)", ErrConflict, res.Status)
 	}
 	s.bumpRoomVersion(roomID)
 	return nil
@@ -836,7 +841,7 @@ func (s *Store) PostReplyMessage(ctx context.Context, roomID, participantID, par
 	if err != nil {
 		return ChatEvent{}, err
 	}
-	payloadBytes, _ := json.Marshal(TextPayload{Body: cleanBody})
+	payloadBytes, _ := marshalJSONFast(TextPayload{Body: cleanBody})
 	now := s.nowRFC3339()
 
 	seq, err := s.allocateSeqAndExec(ctx, roomID, eventID, []rhiza.SQLStatement{{
@@ -886,13 +891,27 @@ func (s *Store) PostAgentMessage(ctx context.Context, workspaceID, roomID, agent
 			return ChatEvent{}, err
 		}
 		now := s.nowRFC3339()
-		_, _ = s.rhiza.db.Execute(ctx, rhiza.ExecuteRequest{
+		execRes, execErr := s.rhiza.db.Execute(ctx, rhiza.ExecuteRequest{
 			RequestID: requestID("agent-part", HashToken(roomID+"\x00"+partID)[:12]),
 			Statements: []rhiza.SQLStatement{{
-				SQL:  `INSERT INTO pabal_chat_participants(room_id,participant_id,party_id,kind,principal_ref,guest_token_hash,display_name,role,revoked_at,claimed_at,created_at) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM pabal_chat_participants WHERE room_id = ? AND principal_ref = ? AND revoked_at = '')`,
-				Args: []any{roomID, partID, HostPartyID(workspaceID), string(ParticipantAgent), principalRef, "", truncateRunes(agentName, 80), string(RoleParticipant), "", "", now, roomID, principalRef},
+				SQL:                  `INSERT INTO pabal_chat_participants(room_id,participant_id,party_id,kind,principal_ref,guest_token_hash,display_name,role,revoked_at,claimed_at,created_at) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM pabal_chat_participants WHERE room_id = ? AND principal_ref = ? AND revoked_at = '')`,
+				Args:                 []any{roomID, partID, HostPartyID(workspaceID), string(ParticipantAgent), principalRef, "", truncateRunes(agentName, 80), string(RoleParticipant), "", "", now, roomID, principalRef},
+				ExpectedRowsAffected: int64Ptr(1),
 			}},
 		})
+		if execErr != nil || execRes.Status != rhiza.MutationCommitted {
+			if existingRes, qErr := s.rhiza.db.Query(ctx, rhiza.QueryRequest{
+				SQL:         `SELECT participant_id FROM pabal_chat_participants WHERE room_id = ? AND principal_ref = ? AND kind = 'agent' AND revoked_at = '' LIMIT 1`,
+				Args:        []any{roomID, principalRef},
+				Consistency: s.rhiza.readConsistency(),
+			}); qErr == nil && len(existingRes.Rows) > 0 {
+				partID = asString(existingRes.Rows[0][0])
+			} else if execErr != nil {
+				return ChatEvent{}, fmt.Errorf("register agent participant: %w", execErr)
+			} else {
+				return ChatEvent{}, fmt.Errorf("%w: register agent participant rejected (%s)", ErrConflict, execRes.Status)
+			}
+		}
 	}
 	return s.PostReplyMessage(ctx, roomID, partID, parentMessageID, body, false)
 }
@@ -912,8 +931,11 @@ func (s *Store) HideMessageForParticipant(ctx context.Context, roomID, participa
 			Args: []any{roomID, messageID, participantID, now},
 		}},
 	})
-	if err != nil || res.Status != rhiza.MutationCommitted {
+	if err != nil {
 		return fmt.Errorf("hide message: %w", err)
+	}
+	if res.Status != rhiza.MutationCommitted {
+		return fmt.Errorf("%w: hide message rejected (%s)", ErrConflict, res.Status)
 	}
 	s.bumpRoomVersion(roomID)
 	return nil
@@ -987,7 +1009,7 @@ func (s *Store) EditMessage(ctx context.Context, roomID, participantID, messageI
 	if err != nil {
 		return ChatEvent{}, err
 	}
-	payloadBytes, _ := json.Marshal(TextPayload{Body: cleanBody})
+	payloadBytes, _ := marshalJSONFast(TextPayload{Body: cleanBody})
 	now := s.nowRFC3339()
 
 	seq, err := s.allocateSeqAndExec(ctx, roomID, eventID, []rhiza.SQLStatement{{
@@ -1059,7 +1081,7 @@ func (s *Store) DeleteMessage(ctx context.Context, roomID, participantID string,
 	if err != nil {
 		return ChatEvent{}, err
 	}
-	payloadBytes, _ := json.Marshal(DeletePayload{Reason: "user_deleted"})
+	payloadBytes, _ := marshalJSONFast(DeletePayload{Reason: "user_deleted"})
 	now := s.nowRFC3339()
 
 	seq, err := s.allocateSeqAndExec(ctx, roomID, eventID, []rhiza.SQLStatement{
@@ -1135,7 +1157,7 @@ func (s *Store) AttachFile(ctx context.Context, roomID, participantID string, at
 	if err != nil {
 		return ChatEvent{}, err
 	}
-	payloadBytes, _ := json.Marshal(attach)
+	payloadBytes, _ := marshalJSONFast(attach)
 	now := s.nowRFC3339()
 
 	roomUpdate := rhiza.SQLStatement{
@@ -1499,7 +1521,7 @@ func (s *Store) ToggleReaction(ctx context.Context, roomID, messageID, participa
 	}
 	added := len(res.Rows) == 0
 	now := s.nowRFC3339()
-	payloadBytes, _ := json.Marshal(ReactionPayload{Emoji: emoji, Added: added})
+	payloadBytes, _ := marshalJSONFast(ReactionPayload{Emoji: emoji, Added: added})
 	evtID, err := newRandomID("evt")
 	if err != nil {
 		return false, ChatEvent{}, err
@@ -1535,7 +1557,7 @@ func (s *Store) SetPinned(ctx context.Context, roomID, messageID, participantID 
 		return ChatEvent{}, err
 	}
 	now := s.nowRFC3339()
-	payloadBytes, _ := json.Marshal(PinPayload{Pinned: pinned})
+	payloadBytes, _ := marshalJSONFast(PinPayload{Pinned: pinned})
 	evtID, err := newRandomID("evt")
 	if err != nil {
 		return ChatEvent{}, err
@@ -1752,7 +1774,7 @@ func (s *Store) RevokeInviteOrParticipant(ctx context.Context, workspaceID, room
 	if err != nil {
 		return nil, err
 	}
-	payloadBytes, _ := json.Marshal(LifecyclePayload{InviteID: inviteID, TargetParticipantID: participantID})
+	payloadBytes, _ := marshalJSONFast(LifecyclePayload{InviteID: inviteID, TargetParticipantID: participantID})
 	if _, err := s.allocateSeqAndExec(ctx, roomID, "revoke-"+revokeID, stmts, eventID, "", "", actor, KindRevoke, VisibilityShared, string(payloadBytes), now, "", nil); err != nil {
 		return nil, err
 	}
@@ -1761,7 +1783,8 @@ func (s *Store) RevokeInviteOrParticipant(ctx context.Context, workspaceID, room
 }
 
 func (s *Store) ClaimGuestParticipant(ctx context.Context, roomID, rawGuestToken, principalRef, displayName string) (Participant, string, error) {
-	if !ValidID(roomID) || strings.TrimSpace(rawGuestToken) == "" || strings.TrimSpace(principalRef) == "" {
+	principalRef = strings.TrimSpace(principalRef)
+	if !ValidID(roomID) || strings.TrimSpace(rawGuestToken) == "" || !ValidID(principalRef) {
 		return Participant{}, "", ErrInvalidInput
 	}
 	room, err := s.GetRoomByID(ctx, roomID)
@@ -1807,7 +1830,7 @@ func (s *Store) ClaimGuestParticipant(ctx context.Context, roomID, rawGuestToken
 	if err != nil {
 		return Participant{}, "", err
 	}
-	payloadBytes, _ := json.Marshal(LifecyclePayload{TargetParticipantID: part.ParticipantID, ClaimedPrincipal: principalRef})
+	payloadBytes, _ := marshalJSONFast(LifecyclePayload{TargetParticipantID: part.ParticipantID, ClaimedPrincipal: principalRef})
 	if _, err := s.allocateSeqAndExec(ctx, room.ID, "claim-"+part.ParticipantID, []rhiza.SQLStatement{{
 		SQL:                  `UPDATE pabal_chat_participants SET kind = 'external_org', principal_ref = ?, guest_token_hash = ?, display_name = ?, claimed_at = ? WHERE room_id = ? AND participant_id = ? AND claimed_at = '' AND revoked_at = ''`,
 		Args:                 []any{principalRef, newClaimedHash, part.DisplayName, now, room.ID, part.ParticipantID},
@@ -1989,8 +2012,11 @@ func (s *Store) CreateExtractedItem(ctx context.Context, roomID string, kind Ext
 			Args: []any{itemID, roomID, string(kind), string(visibility), partyID, cleanTitle, strings.TrimSpace(body), strings.TrimSpace(dueAt), "open", now},
 		}},
 	})
-	if err != nil || res.Status != rhiza.MutationCommitted {
+	if err != nil {
 		return ExtractedItem{}, fmt.Errorf("insert extracted item: %w", err)
+	}
+	if res.Status != rhiza.MutationCommitted {
+		return ExtractedItem{}, fmt.Errorf("%w: insert extracted item rejected (%s)", ErrConflict, res.Status)
 	}
 	return ExtractedItem{
 		ID:         itemID,

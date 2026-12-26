@@ -2,7 +2,6 @@ package pabal
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/mrchypark/rhiza/pkg/managedruntime"
 )
 
 const (
@@ -81,7 +82,7 @@ func (h *roomHub) broadcast(evt ChatEvent) {
 }
 
 func (h *roomHub) broadcastTyping(roomID, participantID, displayName string) {
-	payload, _ := json.Marshal(map[string]string{
+	payload, _ := marshalJSONFast(map[string]string{
 		"participant_id": participantID,
 		"display_name":   displayName,
 	})
@@ -277,7 +278,7 @@ func (s *Server) Handler(allowInternal bool) http.Handler {
 	if allowInternal && s.SegCache != nil {
 		mux.HandleFunc(InternalCachePathPrefix, s.SegCache.ServeInternalCache)
 	}
-	return withRequestDecompression(mux)
+	return managedruntime.WithGuardProbe(withRequestDecompression(mux), s.Store.rhiza.App())
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -345,7 +346,7 @@ func parseWorkspaceChatsPath(path string) (workspaceID, tail string, ok bool) {
 }
 
 func (s *Server) publishTyping(ctx context.Context, roomID, participantID, displayName string) {
-	payload, _ := json.Marshal(map[string]string{
+	payload, _ := marshalJSONFast(map[string]string{
 		"participant_id": participantID,
 		"display_name":   displayName,
 	})
@@ -363,7 +364,7 @@ func (s *Server) publishRevoke(ctx context.Context, roomID string, participantID
 	}
 	s.hub.revokeParticipants(roomID, participantIDs)
 	if s.Store != nil && s.Store.rhiza != nil {
-		payload, _ := json.Marshal(map[string][]string{"participant_ids": participantIDs})
+		payload, _ := marshalJSONFast(map[string][]string{"participant_ids": participantIDs})
 		_ = s.Store.rhiza.EphemeralPublish(ctx, "pabal:revoke:"+roomID, payload)
 	}
 }
@@ -482,8 +483,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 				Direct     bool     `json:"direct"`
 				MemberRefs []string `json:"member_refs"`
 			}
-			if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
-				http.Error(w, "invalid JSON", http.StatusBadRequest)
+			if !decodeJSONBody(w, r, 16*1024, &req, false) {
 				return
 			}
 			scope, err := NormalizeRoomScope(req.Scope)
@@ -494,7 +494,12 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			if req.Direct && scope == RoomScopeInternalPrivate && len(req.MemberRefs) == 1 {
 				targetRef := strings.TrimSpace(req.MemberRefs[0])
 				if targetRef != "" && targetRef != actor.Subject {
-					if existing, found, fErr := s.Store.FindDirectPrivateRoom(r.Context(), workspaceID, actor.Subject, targetRef); fErr == nil && found {
+					existing, found, fErr := s.Store.FindDirectPrivateRoom(r.Context(), workspaceID, actor.Subject, targetRef)
+					if fErr != nil {
+						writeErr(w, fErr)
+						return
+					}
+					if found {
 						writeJSON(w, r, http.StatusOK, map[string]any{
 							"room":     existing,
 							"existing": true,
@@ -569,7 +574,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && action == "attachments":
 		s.handleUploadAttachment(w, r, workspaceID, roomID, part.ParticipantID, actor.Subject)
 	case r.Method == http.MethodGet && strings.HasPrefix(action, "attachments/"):
-		s.handleDownloadAttachment(w, r, workspaceID, roomID, strings.TrimPrefix(action, "attachments/"), false)
+		s.handleDownloadAttachment(w, r, workspaceID, room, strings.TrimPrefix(action, "attachments/"), false)
 	case r.Method == http.MethodGet && action == "extracted":
 		items, err := s.Store.ListExtractedItems(r.Context(), roomID, part.PartyID, false)
 		if err != nil {
@@ -585,8 +590,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			Body       string        `json:"body"`
 			DueAt      string        `json:"due_at"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+		if !decodeJSONBody(w, r, 32*1024, &req, false) {
 			return
 		}
 		if req.Kind == "" {
@@ -613,8 +617,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			PrincipalRef string `json:"principal_ref"`
 			DisplayName  string `json:"display_name"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+		if !decodeJSONBody(w, r, 16*1024, &req, false) {
 			return
 		}
 		added, err := s.Store.AddInternalMember(r.Context(), workspaceID, roomID, actor.Subject, req.PrincipalRef, req.DisplayName)
@@ -638,11 +641,8 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			TTLHours int `json:"ttl_hours"`
 		}
-		if r.Body != nil {
-			if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-				http.Error(w, "invalid JSON", http.StatusBadRequest)
-				return
-			}
+		if !decodeJSONBody(w, r, 4*1024, &req, true) {
+			return
 		}
 		var ttl time.Duration
 		if req.TTLHours > 0 {
@@ -673,8 +673,7 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 			ParticipantID string `json:"participant_id"`
 			All           bool   `json:"all"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+		if !decodeJSONBody(w, r, 16*1024, &req, false) {
 			return
 		}
 		revoked, err := s.Store.RevokeInviteOrParticipant(r.Context(), workspaceID, roomID, req.RevokeID, req.InviteID, req.ParticipantID, req.All, actor.Subject)
@@ -809,8 +808,7 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 			InviteToken string `json:"invite_token"`
 			DisplayName string `json:"display_name"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+		if !decodeJSONBody(w, r, 16*1024, &req, false) {
 			return
 		}
 		if !s.limiter.allow("join:"+HashToken(req.InviteToken), 20) {
@@ -833,8 +831,7 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 			PrincipalRef string `json:"principal_ref"`
 			DisplayName  string `json:"display_name"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+		if !decodeJSONBody(w, r, 16*1024, &req, false) {
 			return
 		}
 		part, claimedTok, err := s.Store.ClaimGuestParticipant(r.Context(), req.RoomID, req.GuestToken, req.PrincipalRef, req.DisplayName)
@@ -880,7 +877,7 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 		}
 		s.handleUploadAttachment(w, r, room.WorkspaceID, roomID, part.ParticipantID, part.ParticipantID)
 	case r.Method == http.MethodGet && strings.HasPrefix(action, "attachments/"):
-		s.handleDownloadAttachment(w, r, room.WorkspaceID, roomID, strings.TrimPrefix(action, "attachments/"), true)
+		s.handleDownloadAttachment(w, r, room.WorkspaceID, room, strings.TrimPrefix(action, "attachments/"), true)
 	case r.Method == http.MethodGet && action == "extracted":
 		items, err := s.Store.ListExtractedItems(r.Context(), roomID, "", true)
 		if err != nil {
@@ -980,8 +977,7 @@ func (s *Server) handleInvokeAgent(w http.ResponseWriter, r *http.Request, works
 		ConnectionID    string `json:"connection_id"`
 		ParentMessageID string `json:"parent_message_id"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, 64*1024, &req, false) {
 		return
 	}
 	prompt := strings.TrimSpace(req.Prompt)
@@ -1170,8 +1166,7 @@ func (s *Server) handleUpdateNotificationPolicy(w http.ResponseWriter, r *http.R
 	var req struct {
 		NotificationPolicy NotificationPolicy `json:"notification_policy"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, 4*1024, &req, false) {
 		return
 	}
 	if err := s.Store.UpdateNotificationPolicy(r.Context(), roomID, participantID, req.NotificationPolicy); err != nil {
@@ -1185,8 +1180,7 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request, roomID, 
 	var req struct {
 		Seq int64 `json:"seq"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, 4*1024, &req, false) {
 		return
 	}
 	if err := s.Store.MarkRoomRead(r.Context(), roomID, participantID, req.Seq); err != nil {
@@ -1201,8 +1195,7 @@ func (s *Server) handleToggleReaction(w http.ResponseWriter, r *http.Request, ro
 		MessageID string `json:"message_id"`
 		Emoji     string `json:"emoji"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, 4*1024, &req, false) {
 		return
 	}
 	added, evt, err := s.Store.ToggleReaction(r.Context(), roomID, req.MessageID, participantID, req.Emoji, sharedOnly)
@@ -1219,8 +1212,7 @@ func (s *Server) handleSetPinned(w http.ResponseWriter, r *http.Request, roomID,
 		MessageID string `json:"message_id"`
 		Pinned    bool   `json:"pinned"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, 4*1024, &req, false) {
 		return
 	}
 	evt, err := s.Store.SetPinned(r.Context(), roomID, req.MessageID, participantID, req.Pinned, sharedOnly)
@@ -1239,8 +1231,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request, roomI
 		ParentMessageID string `json:"parent_message_id"`
 		Body            string `json:"body"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, 32*1024, &req, false) {
 		return
 	}
 	var (
@@ -1292,6 +1283,14 @@ func verifySniffedMIME(declared string, data []byte) (string, error) {
 	if cleanDeclared == "application/pdf" && sniffed != "application/pdf" {
 		return "", fmt.Errorf("%w: PDF content mismatch (%s)", ErrInvalidInput, sniffed)
 	}
+	if strings.HasPrefix(cleanDeclared, "audio/") {
+		audioOK := strings.HasPrefix(sniffed, "audio/") ||
+			(cleanDeclared == "audio/ogg" && sniffed == "application/ogg") ||
+			(cleanDeclared == "audio/mp4" && sniffed == "video/mp4")
+		if !audioOK {
+			return "", fmt.Errorf("%w: audio content mismatch (%s vs %s)", ErrInvalidInput, cleanDeclared, sniffed)
+		}
+	}
 	return cleanDeclared, nil
 }
 
@@ -1302,8 +1301,16 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request, 
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, MaxAttachmentBytes+64*1024)
 	if err := r.ParseMultipartForm(MaxAttachmentBytes); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "attachment exceeds limit", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "attachment exceeds limit or invalid multipart", http.StatusBadRequest)
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -1356,12 +1363,12 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, r, http.StatusCreated, map[string]any{"event": evt})
 }
 
-func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request, workspaceID, roomID, assetID string, sharedOnly bool) {
+func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request, workspaceID string, room Room, assetID string, sharedOnly bool) {
 	if s.Blobs == nil {
 		http.Error(w, "blob store unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	ok, att, err := s.Store.HasAttachment(r.Context(), roomID, assetID, sharedOnly)
+	ok, att, err := s.Store.HasAttachmentWithArchive(r.Context(), room, assetID, sharedOnly, s.Blobs, s.SegCache)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -1521,7 +1528,7 @@ func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, roomID 
 			var tp struct {
 				ParticipantID string `json:"participant_id"`
 			}
-			if json.Unmarshal(raw, &tp) == nil && tp.ParticipantID == part.ParticipantID {
+			if unmarshalJSONFast(raw, &tp) == nil && tp.ParticipantID == part.ParticipantID {
 				continue
 			}
 			if _, err := fmt.Fprintf(sw, "event: typing\ndata: %s\n\n", string(raw)); err != nil {
@@ -1538,7 +1545,7 @@ func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, roomID 
 			var rv struct {
 				ParticipantIDs []string `json:"participant_ids"`
 			}
-			if json.Unmarshal(raw, &rv) == nil {
+			if unmarshalJSONFast(raw, &rv) == nil {
 				for _, id := range rv.ParticipantIDs {
 					if id == part.ParticipantID {
 						return

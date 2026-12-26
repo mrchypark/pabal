@@ -3,7 +3,6 @@ package pabal
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -56,7 +55,7 @@ func (d *WebhookAlertDispatcher) DispatchChatAlert(ctx context.Context, room Roo
 	if hookURL == "" || len(recipientIDs) == 0 {
 		return
 	}
-	payload, err := json.Marshal(map[string]any{
+	payload, err := marshalJSONFast(map[string]any{
 		"event_type":    "chat.alert.triggered",
 		"room_id":       room.ID,
 		"seq":           evt.Seq,
@@ -494,7 +493,7 @@ func (s *Store) DeleteMessageWithArchive(ctx context.Context, roomID, participan
 	if err != nil {
 		return ChatEvent{}, err
 	}
-	payloadBytes, _ := json.Marshal(DeletePayload{Reason: "user_deleted"})
+	payloadBytes, _ := marshalJSONFast(DeletePayload{Reason: "user_deleted"})
 	now := s.nowRFC3339()
 	seq, err := s.allocateSeqAndExec(ctx, roomID, eventID, []rhiza.SQLStatement{{
 		SQL:  `INSERT OR REPLACE INTO pabal_chat_deleted_messages(room_id,message_id,deleted_by,deleted_at,reason) VALUES(?,?,?,?,?)`,
@@ -541,7 +540,7 @@ func (s *Store) ListEventsAfterWithArchiveOptions(ctx context.Context, room Room
 		}
 		evts, fErr := segCache.FetchSegmentEvents(ctx, room.WorkspaceID, seg, blobs)
 		if fErr != nil {
-			continue
+			return nil, nil, 0, fmt.Errorf("fetch cold segment %s: %w", seg.SegmentID, fErr)
 		}
 		for _, ev := range evts {
 			if ev.Seq <= afterSeq || (sharedOnly && ev.Visibility != VisibilityShared) {
@@ -570,18 +569,15 @@ func (s *Store) ListEventsAfterWithArchiveOptions(ctx context.Context, room Room
 		coldMsgs = projectSegmentEventsToMessages(coldEvents, softDeletes, hidden, sharedOnly)
 	}
 
-	hotEvts, hotMsgs, hotMaxSeq, err := s.ListEventsAfterWithOptions(ctx, room.ID, viewerParticipantID, afterSeq, sharedOnly, limit, includeEvents, includeMessages)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-
-	maxSeq := afterSeq
-	if hotMaxSeq > maxSeq {
-		maxSeq = hotMaxSeq
-	}
-	for _, ev := range coldEvents {
-		if ev.Seq > maxSeq {
-			maxSeq = ev.Seq
+	var (
+		hotEvts []ChatEvent
+		hotMsgs []MessageView
+	)
+	if len(coldEvents) < limit {
+		var hErr error
+		hotEvts, hotMsgs, _, hErr = s.ListEventsAfterWithOptions(ctx, room.ID, viewerParticipantID, afterSeq, sharedOnly, limit-len(coldEvents), includeEvents, includeMessages)
+		if hErr != nil {
+			return nil, nil, 0, hErr
 		}
 	}
 
@@ -627,7 +623,58 @@ func (s *Store) ListEventsAfterWithArchiveOptions(ctx context.Context, room Room
 			mergedMsgs = mergedMsgs[:limit]
 		}
 	}
+
+	maxSeq := afterSeq
+	for _, ev := range mergedEvts {
+		if ev.Seq > maxSeq {
+			maxSeq = ev.Seq
+		}
+	}
+	for _, m := range mergedMsgs {
+		if m.LastSeq > maxSeq {
+			maxSeq = m.LastSeq
+		}
+	}
 	return mergedEvts, mergedMsgs, maxSeq, nil
+}
+
+// HasAttachmentWithArchive checks hot storage first and falls back to sealed cold
+// segments (respecting soft-delete tombstones and sharedOnly) for evicted rooms.
+func (s *Store) HasAttachmentWithArchive(ctx context.Context, room Room, assetID string, sharedOnly bool, blobs BlobStore, segCache *SegmentCache) (bool, AttachPayload, error) {
+	ok, att, err := s.HasAttachment(ctx, room.ID, assetID, sharedOnly)
+	if err != nil || ok || room.EvictedThroughSeq <= 0 {
+		return ok, att, err
+	}
+	segs, sErr := s.ListSealedSegments(ctx, room.ID)
+	if sErr != nil || len(segs) == 0 {
+		return false, AttachPayload{}, sErr
+	}
+	softDeletes, sdErr := s.ListSoftDeletedMessages(ctx, room.ID)
+	if sdErr != nil {
+		return false, AttachPayload{}, sdErr
+	}
+	for i := len(segs) - 1; i >= 0; i-- {
+		evts, fErr := segCache.FetchSegmentEvents(ctx, room.WorkspaceID, segs[i], blobs)
+		if fErr != nil {
+			return false, AttachPayload{}, fmt.Errorf("fetch cold segment %s: %w", segs[i].SegmentID, fErr)
+		}
+		for _, ev := range evts {
+			if ev.Kind != KindAttach {
+				continue
+			}
+			if sharedOnly && ev.Visibility != VisibilityShared {
+				continue
+			}
+			if softDeletes[ev.MessageID] != "" {
+				continue
+			}
+			var p AttachPayload
+			if unmarshalJSONFast([]byte(ev.PayloadJSON), &p) == nil && p.AssetID == assetID {
+				return true, p, nil
+			}
+		}
+	}
+	return false, AttachPayload{}, nil
 }
 
 // GetMessageWithArchive fetches a single message by ID from hot storage, falling

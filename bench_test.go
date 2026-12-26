@@ -107,7 +107,9 @@ func BenchmarkEventsHTTPHot(b *testing.B) {
 	}
 	b.ReportMetric(float64(rawBytes), "raw_bytes")
 	b.ReportMetric(float64(wireBytes), "wire_bytes")
-	b.ReportMetric(float64(rawBytes)/float64(wireBytes), "size_x")
+	if wireBytes > 0 {
+		b.ReportMetric(float64(rawBytes)/float64(wireBytes), "size_x")
+	}
 }
 
 func BenchmarkEventsHTTPHotETag304(b *testing.B) {
@@ -180,7 +182,9 @@ func BenchmarkEventsHTTPColdArchive(b *testing.B) {
 	b.ReportMetric(float64(blobBytes), "blob_bytes")
 	b.ReportMetric(float64(rawBytes), "raw_bytes")
 	b.ReportMetric(float64(wireBytes), "wire_bytes")
-	b.ReportMetric(float64(rawBytes)/float64(wireBytes), "size_x")
+	if wireBytes > 0 {
+		b.ReportMetric(float64(rawBytes)/float64(wireBytes), "size_x")
+	}
 }
 
 func BenchmarkColdSegmentFetch(b *testing.B) {
@@ -263,7 +267,9 @@ func BenchmarkEventsHTTPCompactPreview(b *testing.B) {
 	}
 	b.ReportMetric(float64(fullRawBytes), "full_raw_bytes")
 	b.ReportMetric(float64(wireBytes), "wire_bytes")
-	b.ReportMetric(float64(fullRawBytes)/float64(wireBytes), "size_x")
+	if wireBytes > 0 {
+		b.ReportMetric(float64(fullRawBytes)/float64(wireBytes), "size_x")
+	}
 }
 
 func BenchmarkEventsHTTPHandlerDirect(b *testing.B) {
