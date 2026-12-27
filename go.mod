@@ -7,7 +7,7 @@ require (
 	github.com/goccy/go-json v0.12.0
 	github.com/klauspost/compress v1.21.0
 	github.com/mrchypark/daramjwee v0.15.2
-	github.com/mrchypark/rhiza v0.55.0
+	github.com/mrchypark/rhiza v0.55.1
 )
 
 require (
