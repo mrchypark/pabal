@@ -51,6 +51,9 @@ Workspace requests are authorized through the pluggable `Authorizer` interface b
 | `PABAL_INVITE_URL_PREFIX` | _(empty)_ | Optional URL prefix prepended to generated `invite_url` responses |
 | `PABAL_GUEST_COOKIE_NAME` | `pabal_chat_guest` | Cookie name used for guest session authentication |
 | `PABAL_GUEST_TOKEN_HEADER` | `X-Pabal-Guest-Token` | Header name used for guest session authentication |
+| `PABAL_STREAM_TICKET_SECRET` | _(random per process)_ | Shared HMAC-SHA256 secret for short-lived single-use SSE stream tickets (required across multi-replica deployments) |
+| `PABAL_STREAM_TICKET_TTL` | `45s` | Lifetime of issued SSE stream tickets (`5s..5m`) |
+| `PABAL_STREAM_URL_PREFIX` | _(empty)_ | Optional origin prefix prepended to `stream_url` returned by `POST .../stream-ticket` |
 | `PABAL_AGENT_URL` | _(empty)_ | Optional external HTTP agent runtime endpoint for `POST .../agent` |
 | `PABAL_AGENT_TOKEN` | _(empty)_ | Optional bearer token sent to `PABAL_AGENT_URL` |
 | `PABAL_AGENT_TIMEOUT` | `60s` | HTTP timeout for external agent invocations |
