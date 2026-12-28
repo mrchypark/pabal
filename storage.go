@@ -598,6 +598,20 @@ func (s *RhizaStore) migrate(ctx context.Context) error {
 )`},
 			},
 		},
+		{
+			Version: 3,
+			Name:    "pabal_chat_stream_tickets",
+			Statements: []rhiza.SQLStatement{
+				{SQL: `CREATE TABLE IF NOT EXISTS pabal_chat_stream_tickets (
+    jti TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL,
+    participant_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT NOT NULL
+)`},
+				{SQL: `CREATE INDEX IF NOT EXISTS idx_pabal_stream_tickets_exp ON pabal_chat_stream_tickets(expires_at)`},
+			},
+		},
 	})
 }
 

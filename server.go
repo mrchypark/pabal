@@ -158,16 +158,19 @@ func (l *guestRateLimiter) allow(key string, maxPerMin int) bool {
 
 // ServerConfig wires dependencies into a pabal HTTP/SSE Server.
 type ServerConfig struct {
-	Rhiza            *RhizaStore
-	Blobs            BlobStore
-	Authorizer       Authorizer
-	Sink             EventSink
-	Alerts           AlertDispatcher
-	Agent            AgentInvoker
-	Archive          ArchiveConfig
-	InviteURLPrefix  string
-	GuestCookieName  string
-	GuestTokenHeader string
+	Rhiza              *RhizaStore
+	Blobs              BlobStore
+	Authorizer         Authorizer
+	Sink               EventSink
+	Alerts             AlertDispatcher
+	Agent              AgentInvoker
+	Archive            ArchiveConfig
+	InviteURLPrefix    string
+	GuestCookieName    string
+	GuestTokenHeader   string
+	StreamTicketSecret string
+	StreamTicketTTL    time.Duration
+	StreamURLPrefix    string
 }
 
 // Server serves pabal's HTTP and SSE chat endpoints.
@@ -185,6 +188,7 @@ type Server struct {
 	limiter          *guestRateLimiter
 	respCache        *eventsResponseCache
 	metaCache        *authMetaCache
+	ticketSigner     *streamTicketSigner
 	cacheEnabled     atomic.Bool
 	watchEpoch       atomic.Uint64
 	stopWatch        func()
@@ -225,6 +229,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if tokenHeader == "" {
 		tokenHeader = GuestTokenHeader
 	}
+	ticketSigner, err := newStreamTicketSigner(cfg.StreamTicketSecret, cfg.StreamTicketTTL, cfg.StreamURLPrefix)
+	if err != nil {
+		segCache.Close()
+		return nil, err
+	}
 	srv := &Server{
 		Store:            st,
 		Blobs:            cfg.Blobs,
@@ -239,6 +248,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		limiter:          newGuestRateLimiter(),
 		respCache:        newEventsResponseCache(defaultResponseCacheBytes),
 		metaCache:        newAuthMetaCache(),
+		ticketSigner:     ticketSigner,
 	}
 	if cfg.Rhiza.local {
 		if ch, stop, wErr := cfg.Rhiza.WatchTables("pabal_chat_rooms", "pabal_chat_events", "pabal_chat_messages_view", "pabal_chat_reactions", "pabal_chat_pins", "pabal_chat_participants", "pabal_chat_hidden_messages", "pabal_chat_deleted_messages"); wErr == nil {
@@ -276,6 +286,7 @@ func (s *Server) Handler(allowInternal bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
+	mux.HandleFunc("GET "+StreamTicketPath, s.handleTicketSSEStream)
 	mux.HandleFunc("/api/v1/workspaces/", s.serveWorkspace)
 	mux.HandleFunc("/api/v1/chats/guest/", func(w http.ResponseWriter, r *http.Request) {
 		s.serveGuest(w, r, allowInternal)
@@ -571,7 +582,9 @@ func (s *Server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && action == "events":
 		s.handleListEvents(w, r, room, part.ParticipantID, false, roomVer, watchEp)
 	case r.Method == http.MethodGet && action == "stream":
-		s.handleSSEStream(w, r, roomID, part, false)
+		s.handleSSEStream(w, r, roomID, part, false, 0)
+	case r.Method == http.MethodPost && action == "stream-ticket":
+		s.handleIssueStreamTicket(w, r, workspaceID, roomID, part, false)
 	case r.Method == http.MethodPost && action == "messages":
 		s.handlePostMessage(w, r, roomID, part.ParticipantID, part.Role, false)
 	case r.Method == http.MethodGet && strings.HasPrefix(action, "messages/"):
@@ -866,7 +879,13 @@ func (s *Server) serveGuest(w http.ResponseWriter, r *http.Request, allowInterna
 	case r.Method == http.MethodGet && action == "events":
 		s.handleListEvents(w, r, room, part.ParticipantID, true, roomVer, watchEp)
 	case r.Method == http.MethodGet && action == "stream":
-		s.handleSSEStream(w, r, roomID, part, true)
+		s.handleSSEStream(w, r, roomID, part, true, 0)
+	case r.Method == http.MethodPost && action == "stream-ticket":
+		if !s.limiter.allow("tkt:"+roomID+":"+HashToken(guestTok), 30) {
+			http.Error(w, "guest stream-ticket rate limit exceeded", http.StatusTooManyRequests)
+			return
+		}
+		s.handleIssueStreamTicket(w, r, room.WorkspaceID, roomID, part, true)
 	case r.Method == http.MethodPost && action == "messages":
 		if !s.limiter.allow("msg:"+roomID+":"+HashToken(guestTok), 30) {
 			http.Error(w, "guest message rate limit exceeded", http.StatusTooManyRequests)
@@ -1458,27 +1477,86 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 	_, _ = io.Copy(w, rc)
 }
 
-func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, roomID string, part Participant, sharedOnly bool) {
+func (s *Server) handleIssueStreamTicket(w http.ResponseWriter, r *http.Request, workspaceID, roomID string, part Participant, sharedOnly bool) {
+	var req struct {
+		LastSeenSeq int64 `json:"last_seen_seq"`
+	}
+	if !decodeJSONBody(w, r, 4*1024, &req, true) {
+		return
+	}
+	if req.LastSeenSeq < 0 {
+		writeErr(w, fmt.Errorf("%w: invalid last_seen_seq", ErrInvalidInput))
+		return
+	}
+	resp, err := s.ticketSigner.issue(workspaceID, roomID, part.ParticipantID, part.ClaimedAt, sharedOnly, req.LastSeenSeq)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, r, http.StatusCreated, resp)
+}
+
+func (s *Server) handleTicketSSEStream(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	token := strings.TrimSpace(r.URL.Query().Get("ticket"))
+	if token == "" {
+		http.Error(w, "missing stream ticket", http.StatusUnauthorized)
+		return
+	}
+	claims, err := s.ticketSigner.verify(token)
+	if err != nil {
+		http.Error(w, "invalid or expired stream ticket", http.StatusUnauthorized)
+		return
+	}
+	if err := s.Store.ConsumeStreamTicket(r.Context(), claims); err != nil {
+		if errors.Is(err, ErrStreamTicketUsed) {
+			http.Error(w, "stream ticket already consumed", http.StatusUnauthorized)
+			return
+		}
+		http.Error(w, "stream ticket verification failed", http.StatusInternalServerError)
+		return
+	}
+	room, err := s.Store.GetRoom(r.Context(), claims.WorkspaceID, claims.RoomID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	part, err := s.Store.GetActiveParticipant(r.Context(), room.ID, claims.ParticipantID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if part.ClaimedAt != claims.ClaimedAt {
+		writeErr(w, ErrForbidden)
+		return
+	}
+	s.handleSSEStream(w, r, room.ID, part, claims.SharedOnly, claims.LastSeenSeq)
+}
+
+func (s *Server) handleSSEStream(w http.ResponseWriter, r *http.Request, roomID string, part Participant, sharedOnly bool, defaultLastSeq int64) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	lastSeq, err := parseSeqParam(r, "last_seen_seq")
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	if r.URL.Query().Get("last_seen_seq") == "" {
-		if rawID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); rawID != "" {
-			if parsedID, pErr := strconv.ParseInt(rawID, 10, 64); pErr == nil && parsedID >= 0 {
-				lastSeq = parsedID
-			}
+	lastSeq := defaultLastSeq
+	if r.URL.Query().Get("last_seen_seq") != "" {
+		parsed, err := parseSeqParam(r, "last_seen_seq")
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		lastSeq = parsed
+	} else if rawID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); rawID != "" {
+		if parsedID, pErr := strconv.ParseInt(rawID, 10, 64); pErr == nil && parsedID >= 0 {
+			lastSeq = parsedID
 		}
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-cache, no-store, private")
+	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 

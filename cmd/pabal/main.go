@@ -41,15 +41,27 @@ func main() {
 		log.Fatalf("init agent invoker: %v", err)
 	}
 
+	var streamTicketTTL time.Duration
+	if raw := strings.TrimSpace(os.Getenv("PABAL_STREAM_TICKET_TTL")); raw != "" {
+		d, dErr := time.ParseDuration(raw)
+		if dErr != nil || d <= 0 {
+			log.Fatalf("invalid PABAL_STREAM_TICKET_TTL %q", raw)
+		}
+		streamTicketTTL = d
+	}
+
 	srv, err := pabal.NewServer(pabal.ServerConfig{
-		Rhiza:            store,
-		Blobs:            blobs,
-		Authorizer:       pabal.TrustedHeaderAuthorizer{},
-		Agent:            agent,
-		Archive:          archiveCfg,
-		InviteURLPrefix:  strings.TrimSpace(os.Getenv("PABAL_INVITE_URL_PREFIX")),
-		GuestCookieName:  strings.TrimSpace(os.Getenv("PABAL_GUEST_COOKIE_NAME")),
-		GuestTokenHeader: strings.TrimSpace(os.Getenv("PABAL_GUEST_TOKEN_HEADER")),
+		Rhiza:              store,
+		Blobs:              blobs,
+		Authorizer:         pabal.TrustedHeaderAuthorizer{},
+		Agent:              agent,
+		Archive:            archiveCfg,
+		InviteURLPrefix:    strings.TrimSpace(os.Getenv("PABAL_INVITE_URL_PREFIX")),
+		GuestCookieName:    strings.TrimSpace(os.Getenv("PABAL_GUEST_COOKIE_NAME")),
+		GuestTokenHeader:   strings.TrimSpace(os.Getenv("PABAL_GUEST_TOKEN_HEADER")),
+		StreamTicketSecret: strings.TrimSpace(os.Getenv("PABAL_STREAM_TICKET_SECRET")),
+		StreamTicketTTL:    streamTicketTTL,
+		StreamURLPrefix:    strings.TrimSpace(os.Getenv("PABAL_STREAM_URL_PREFIX")),
 	})
 	if err != nil {
 		log.Fatalf("init pabal server: %v", err)
